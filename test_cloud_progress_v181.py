@@ -81,6 +81,51 @@ class ProgressTests(unittest.TestCase):
             self.network.reply.requestSent.emit();self.network.reply.done=True;self.network.reply.finished.emit();APP.processEvents()
         self.assertEqual(len(self.finished),1);self.assertIsNotNone(self.finished[0][1]);self.assertIsNone(direct.request)
 
+    def test_translation_does_not_wait_on_gui_thread_for_the_system_proxy(self):
+        entered,release=threading.Event(),threading.Event()
+        direct=QNetworkProxy(QNetworkProxy.NoProxy)
+        lookup_threads=[]
+        def lookup(_origin):
+            lookup_threads.append(QThread.currentThread())
+            entered.set()
+            if not release.wait(1):
+                raise TimeoutError('test held the Windows proxy resolver')
+            return [direct]
+
+        class TranslationNetwork(Network):
+            def __init__(self,parent):
+                super().__init__()
+                self.setParent(parent)
+                self.route=QNetworkProxy()
+            def proxy(self):return self.route
+            def setProxy(self,route):self.route=route
+
+        self.api._owns_network=True
+        complete=lambda value,error:self.finished.append((value,error))
+        try:
+            with patch('cloud_api.proxy_routes',side_effect=lookup), \
+                    patch('cloud_api.QNetworkAccessManager',TranslationNetwork):
+                before=time.perf_counter()
+                first=self.api.request('POST','/v1/translation',complete,data={},authenticated=False)
+                second=self.api.request('POST','/v1/align',complete,data={},authenticated=False)
+                self.assertLess(time.perf_counter()-before,.25)
+                self.assertTrue(entered.wait(.5))
+                self.assertEqual(len(self.api._translation_waiters),2)
+                self.assertEqual(len(lookup_threads),1)
+                self.assertIsNot(lookup_threads[0],APP.thread())
+                self.api.cancel(first)
+                self.assertEqual(self.finished[0][1].code,'cancelled')
+                release.set()
+                self.assertTrue(spin(lambda:second in self.api._requests))
+                network=self.api._translation_networks['normal']
+                self.assertEqual(network.route,direct)
+                network.reply.complete()
+                self.assertEqual(len(self.finished),2)
+                self.assertIsNone(self.finished[1][1])
+                self.assertFalse(self.api._translation_waiters)
+        finally:
+            release.set()
+
     def test_progress_is_queued_monotonic_bounded_and_throttled_with_final_value(self):
         threads=[]
         self.request(lambda sent,total:(self.progress.append((sent,total)),threads.append(QThread.currentThread())))

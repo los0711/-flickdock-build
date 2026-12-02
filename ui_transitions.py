@@ -59,7 +59,8 @@ class SelectionSurface(QFrame):
     """
     selection_settled=Signal()
 
-    def __init__(self,parent=None,*,vertical=False,color_role='card',border_role='border',radius=6,motion=True):
+    def __init__(self,parent=None,*,vertical=False,color_role='card',border_role='border',radius=6,motion=True,
+                 slide_duration_ms=None):
         super().__init__(parent)
         self._selection_buttons=[];self._selection_button=None;self._selection_rect=QRectF()
         self._selection_target=QRectF();self._selection_theme=None
@@ -68,8 +69,10 @@ class SelectionSurface(QFrame):
         self._vertical_spring=None
         self._selection_vertical=vertical;self._selection_color_role=color_role
         self._selection_border_role=border_role;self._selection_radius=radius;self._selection_motion=motion
-        if vertical:
-            self._selection_animation=DisplayAnimation(self);self._selection_animation.setDuration(190)
+        self._selection_timed=vertical or slide_duration_ms is not None
+        if self._selection_timed:
+            self._selection_animation=DisplayAnimation(self)
+            self._selection_animation.setDuration(190 if slide_duration_ms is None else slide_duration_ms)
             self._selection_animation.setEasingCurve(exit_curve());self._selection_animation.valueChanged.connect(self._animation_frame)
             self._selection_animation.finished.connect(self.selection_settled)
         else:
@@ -78,7 +81,7 @@ class SelectionSurface(QFrame):
             self._selection_animation.settled.connect(self.selection_settled)
 
     def selection_is_moving(self):
-        if self._selection_vertical:
+        if self._selection_timed:
             return self._selection_animation.state()==self._selection_animation.Running
         return self._selection_animation._timer.isActive()
 
@@ -129,15 +132,16 @@ class SelectionSurface(QFrame):
             return
         if self._selection_rect.isEmpty() or layout or not self._enabled_motion():
             was_moving=self.selection_is_moving()
-            if self._selection_vertical:self._selection_animation.stop()
+            if self._selection_timed:self._selection_animation.stop()
             else:self._selection_animation.jump(dict(x=target.x(),y=target.y(),w=target.width(),h=target.height()))
             self._selection_rect=target;self._selection_opacity=1.;self.update()
             if was_moving:self.selection_settled.emit()
             return
-        if self._selection_vertical:
+        if self._selection_timed:
             self._selection_animation.stop();self._selection_animation.setStartValue(QRectF(self._selection_rect))
             self._selection_start_opacity=self._selection_opacity
-            self._selection_warp=not self._vertical_spring and abs(target.center().y()-self._selection_rect.center().y())>max(72.,target.height()*2.2)
+            self._selection_warp=(self._selection_vertical and not self._vertical_spring
+                                  and abs(target.center().y()-self._selection_rect.center().y())>max(72.,target.height()*2.2))
             curve=QEasingCurve.Linear if self._vertical_spring else QEasingCurve.InOutCubic if self._selection_warp else exit_curve()
             self._selection_animation.setEasingCurve(curve)
             self._selection_animation.setEndValue(target);self._selection_animation.start()
@@ -467,6 +471,8 @@ class WindowFade(QObject):
         self.animation.setEasingCurve(exit_curve())
         self.animation.valueChanged.connect(self._frame)
         self.animation.finished.connect(self._finished);window.installEventFilter(self)
+        self._capture_queued=False
+        self._capturing=False
         self._capture_deadline=QTimer(self);self._capture_deadline.setSingleShot(True)
         self._capture_deadline.timeout.connect(self._capture_expired)
 
@@ -496,10 +502,15 @@ class WindowFade(QObject):
         if event.type()==QEvent.Show and not self.window.isMinimized():
             self.pending=None;self.animation.stop()
             if self.enabled() and not event.spontaneous():
-                # The overlay captures synchronously after the Show event.
-                # Keep the native window visible while the overlay animates.
+                # Capture after the first paint and keep the native window
+                # visible while the overlay animates.
                 self.scale=WINDOW_MIN_SCALE;self.opacity=WINDOW_OPEN_OPACITY;self._start(1.0)
             else:self._reset_zoom();self.window.setWindowOpacity(1.0)
+        elif event.type()==QEvent.Paint and self._awaiting_capture and not self._capturing and not self._capture_queued:
+            # Capture after the pending paint has returned, never recursively
+            # from the first Show/Paint callback.
+            self._capture_queued=True
+            QTimer.singleShot(0,self,self._capture_after_paint)
         elif event.type()==QEvent.Hide:
             self.animation.stop();self.pending=None;self._reset_zoom();self.window.setWindowOpacity(1.0)
         elif event.type()==QEvent.Resize and self.zoom is not None and self.zoom.isVisible():
@@ -514,14 +525,30 @@ class WindowFade(QObject):
         if target==0 and self.zoom.snapshot.isNull():self.zoom.capture(self.window)
         self.zoom.setGeometry(self.window.rect())
         self.zoom.scale=self.scale;self.zoom.opacity=self.opacity
-        self.animation.setStartValue(QPointF(self.opacity,1. if not target else self.scale))
+        self.animation.setStartValue(QPointF(self.opacity,self.scale))
         self.animation.setEndValue(QPointF(target,1.))
+        if target and self.zoom.snapshot.isNull():
+            self._awaiting_capture=True
+            self._capture_deadline.start(240)
+            self.window.update()
+            return
         self._awaiting_capture=False
         if self.zoom.snapshot.isNull() and not self.zoom.capture(self.window):
-            self._capture_expired();return
+            self._finished();return
         self.zoom.scale=self.scale;self.zoom.opacity=self.opacity
         self.zoom.setEnabled(True);self.zoom.show();self.zoom.raise_();self.zoom.update()
         self.animation.start()
+
+    def _capture_after_paint(self):
+        self._capture_queued=False
+        if not self._awaiting_capture or not isValid(self.window) or not self.window.isVisible():return
+        self._capturing=True
+        try:captured=self.zoom.capture(self.window)
+        finally:self._capturing=False
+        if captured:
+            self.zoom.scale=self.scale;self.zoom.opacity=self.opacity
+            self.zoom.setEnabled(True);self.zoom.show();self.zoom.raise_();self.zoom.update()
+            self._captured()
 
     def _capture_expired(self):
         # An occluded/restored native window may never paint the requested

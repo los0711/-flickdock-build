@@ -17,6 +17,7 @@ from pathlib import Path
 from shelf_file_tools import kind
 from shelf_file_tools import text_snippet
 from shelf_file_tools import TEXT_SUFFIXES
+from shortcut_preview import SUFFIXES as SHORTCUT_SUFFIXES
 from transfer_visuals import CLOUD_STATUS_LABELS
 from transfer_visuals import cloud_status_for_ref
 from transfer_visuals import file_presence_label
@@ -44,9 +45,11 @@ def _note_preview_event(name):
 
 
 class ElidedLabel(QLabel):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, defer_elision=False):
         super().__init__(parent)
         self.full_text = ""
+        self._defer_elision = defer_elision
+        self._elision_dirty = False
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.setWordWrap(False)
         self.setFixedHeight(23)
@@ -56,22 +59,56 @@ class ElidedLabel(QLabel):
     def setText(self, text):
         self.full_text = str(text).replace("\n", " ").replace("\r", "")
         self.setAccessibleName(self.full_text)
-        self._elide()
+        self._invalidate_elision()
+
+    def _invalidate_elision(self):
+        if self._defer_elision:
+            self._elision_dirty = True
+            self.update()
+        else:
+            self._elide()
+
+    def _sync_elision(self):
+        if self._elision_dirty:
+            self._elision_dirty = False
+            self._elide()
+
+    def text(self):
+        self._sync_elision()
+        return super().text()
 
     def _elide(self):
         QLabel.setText(self, self.fontMetrics().elidedText(self.full_text, Qt.TextElideMode.ElideRight, max(1, self.width())))
 
     def resizeEvent(self, event):
-        self._elide()
+        if event.size().width() != event.oldSize().width():
+            self._invalidate_elision()
         super().resizeEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._invalidate_elision()
+
+    def _prepare_text_paint(self):
+        if self._elision_dirty:
+            from reference_widgets import outside_content_view
+            if outside_content_view(self):
+                return False
+            self._sync_elision()
+        return True
+
+    def paintEvent(self, event):
+        if self._prepare_text_paint():
+            super().paintEvent(event)
 
 
 class MetadataLabel(ElidedLabel):
     """Draw the description in the UI face and its timestamp in the mono face."""
-    def __init__(self,parent=None):
+    def __init__(self,parent=None,*,defer_elision=False):
         self._description='';self._timestamp='';self._draw_description='';self._draw_timestamp=''
         self._font_key=None;self._mono_font=None;self._normal_metrics=None;self._mono_metrics=None
-        super().__init__(parent)
+        super().__init__(parent,defer_elision=defer_elision)
 
     def _metrics(self):
         from native_ui_common import technical_font
@@ -85,7 +122,7 @@ class MetadataLabel(ElidedLabel):
         self._description=str(description).replace('\n',' ').replace('\r','')
         self._timestamp=str(timestamp).replace('\n',' ').replace('\r','')
         self.full_text=self._description+(' · '+self._timestamp if self._timestamp else '')
-        self.setAccessibleName(self.full_text);self._elide()
+        self.setAccessibleName(self.full_text);self._invalidate_elision()
 
     def setText(self,text):
         self.set_parts(text,'')
@@ -102,13 +139,10 @@ class MetadataLabel(ElidedLabel):
         QLabel.setText(self,self._draw_description+self._draw_timestamp)
         self.update()
 
-    def changeEvent(self,event):
-        super().changeEvent(event)
-        if event.type() in (QEvent.FontChange,QEvent.StyleChange):self._elide()
-
     def paintEvent(self,event):
         if not self._timestamp:
             super().paintEvent(event);return
+        if not self._prepare_text_paint():return
         painter=QPainter(self);painter.setPen(self.palette().color(QPalette.WindowText))
         normal,mono=self._metrics()
         height=max(normal.height(),mono.height());baseline=(self.height()-height)/2+max(normal.ascent(),mono.ascent())
@@ -224,7 +258,10 @@ class PreviewPane(_PreviewSurfaceBase):
             if control._hold_started is not None and control.identity()!=control._hold_identity:
                 control.cancel_hold()
         ref=self.current_path
-        present=bool(ref and ref in self.shelf.display_refs())
+        # Every permanent ref is displayed. Pending placeholders alone need
+        # identity reconciliation with their newly arrived local counterpart.
+        present=bool(ref and (ref in self.shelf.files['permanent'] or
+                    (ref in self.shelf.content.pending and ref in self.shelf.display_refs())))
         ready=present and not self.shelf.content.is_pending(ref)
         self.open_button.setEnabled(ready)
         self.rename_button.setEnabled(ready and not self.shelf.content.is_text(ref))
@@ -237,27 +274,31 @@ class PreviewPane(_PreviewSurfaceBase):
         self.group_zip.setEnabled(group_ready and self.shelf.archive_job is None and not self.shelf._archive_choosing)
         self.group_send_control.setEnabled(group_ready);self.group_send.setEnabled(group_ready);self.group_send_menu.setEnabled(group_ready)
         self.group_remove.setEnabled(bool(refs))
-        self.group_cloud_upload.setEnabled(bool(self._cloud_candidates('upload',refs)))
-        self.group_cloud_remove.setEnabled(bool(self._cloud_candidates('remove',refs)))
+        actions=set()
+        for _,action in self._eligible_cloud_actions(refs):
+            actions.add(action)
+            if len(actions)==2:break
+        self.group_cloud_upload.setEnabled('upload' in actions)
+        self.group_cloud_remove.setEnabled('remove' in actions)
+
+    def _eligible_cloud_actions(self,refs):
+        sync=getattr(self.shelf.manager,'sync',None)
+        if not refs or not sync or not getattr(getattr(sync,'service',None),'signed_in',False):return
+        upload_enabled=getattr(sync,'upload_enabled',True)
+        lookup=getattr(sync,'sync_status_for_ref',None)
+        if not callable(lookup):return
+        busy=getattr(sync,'cloud_copy_busy_for_ref',lambda _:False)
+        permanent=self.shelf.files['permanent']
+        if len(refs)>1:permanent=set(permanent)
+        for ref in dict.fromkeys(refs):
+            if ref not in permanent or self.shelf.content.is_pending(ref) or busy(ref):continue
+            status=lookup(ref)
+            if status=='synced':yield ref,'remove'
+            elif upload_enabled and ref not in self._cloud_batch_checks and not self.shelf.content.transfers.get(ref):
+                yield ref,'upload'
 
     def _cloud_candidates(self,action,refs):
-        sync=getattr(self.shelf.manager,'sync',None)
-        if not sync or not getattr(getattr(sync,'service',None),'signed_in',False):return []
-        if action=='upload' and not getattr(sync,'upload_enabled',True):return []
-        lookup=getattr(sync,'sync_status_for_ref',None)
-        if not callable(lookup):return []
-        busy=getattr(sync,'cloud_copy_busy_for_ref',lambda _:False)
-        result=[]
-        for ref in dict.fromkeys(refs):
-            if ref not in self.shelf.files['permanent'] or self.shelf.content.is_pending(ref) or busy(ref):continue
-            status=lookup(ref)
-            if action=='remove':
-                if status=='synced':result.append(ref)
-            elif status!='synced' and ref not in self._cloud_batch_checks:
-                state=self.shelf.content.transfers.get(ref)
-                if not state:
-                    result.append(ref)
-        return result
+        return [ref for ref,eligible in self._eligible_cloud_actions(refs) if eligible==action]
 
     def upload_selected_to_cloud(self):
         manager=self.shelf.manager;sync=getattr(manager,'sync',None)
@@ -540,38 +581,40 @@ class PreviewPane(_PreviewSurfaceBase):
             self.copy_button.setToolTip("复制链接" if self.shelf.content.category(ref)=='links' else "复制文字")
             return
         source=Path(ref)
-        from shortcut_preview import shortcut_details
-        shortcut=shortcut_details(source)
-        if shortcut is not None:
-            if shortcut.get('url') and QApplication.instance().platformName() not in ('offscreen','minimal'):
-                self.shelf.queue_link_previews([ref])
+        suffix=source.suffix.lower()
+        if suffix in SHORTCUT_SUFFIXES:
             cover=meta.get('preview_image')
-            if cover and self._show_image(cover):pass
-            else:
-                self.text.setPlainText(shortcut['description']);self.stack.setCurrentWidget(self.text)
-        elif self.shelf.content.category(ref)=='images' and self._show_image(ref):
-            self.info.setText("矢量图像" if source.suffix.lower() in ('.svg','.svgz') else kind(ref)+" 图像")
-        elif self.shelf.content.category(ref) in ('video','audio') and MediaPreview.can_preview(ref):
-            _note_preview_event('preview.video.select' if self.shelf.content.category(ref)=='video' else 'preview.audio.select')
+            if not (cover and self._show_image(cover)):self._show_text_loading()
+            self._text_loader.request(ref)
+        elif category=='images' and self._show_image(ref):
+            self.info.setText("矢量图像" if suffix in ('.svg','.svgz') else kind(ref)+" 图像")
+        elif category in ('video','audio') and MediaPreview.can_preview(ref):
+            _note_preview_event('preview.video.select' if category=='video' else 'preview.audio.select')
             self.media.set_source(ref,poster=self.shelf.preview_cache.get(ref))
             self.stack.setCurrentWidget(self.media)
-            self.info.setText("视频" if self.shelf.content.category(ref)=='video' else "音频")
-        elif source.suffix.lower() in TEXT_SUFFIXES:
-            self.text.setPlainText('正在读取文本预览…');self.stack.setCurrentWidget(self.text)
-            self.copy_button.setEnabled(False)
+            self.info.setText("视频" if category=='video' else "音频")
+        elif suffix in TEXT_SUFFIXES:
+            self._show_text_loading()
             self._text_loader.request(ref)
         else:
             self.icon.set_content("file",pixmap=self.shelf.item_pixmap(ref,128,dpr=self.devicePixelRatioF()))
             self.stack.setCurrentWidget(self.icon)
-            try: size=source.stat().st_size if source.is_file() else 0
-            except OSError: size=0
-            self.info.setText(kind(ref)+" · "+(f"{size/1024:.1f} KB" if size<1024*1024 else f"{size/(1024*1024):.1f} MB"))
         from reference_widgets import item_detail
         self.info.setText(item_detail(self.shelf,ref))
         self.copy_button.setToolTip("复制文字内容" if self.stack.currentWidget() is self.text else "复制文件")
 
+    def _show_text_loading(self):
+        placeholder='正在读取文本预览…'
+        if self.text.document().characterCount()!=len(placeholder)+1 or self.text.toPlainText()!=placeholder:
+            self.text.setPlainText(placeholder)
+        self.stack.setCurrentWidget(self.text)
+        self.copy_button.setEnabled(False)
+
     def _text_ready(self,ref,value):
         if ref!=self.current_path or value is None:return
+        url=value.get('shortcut_url')
+        if url and QApplication.instance().platformName() not in ('offscreen','minimal'):
+            self.shelf.queue_link_previews([ref],known_urls={ref:url})
         self.copy_button.setEnabled(True)
         if value.get('error'):
             self.text.setPlainText('暂时无法读取文本预览，请打开原文件。');return

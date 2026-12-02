@@ -28,6 +28,7 @@ from PySide6.QtWidgets import QWidgetAction
 from app_version import APP_NAME
 from async_images import ImageCache
 from capture_files import CopyFilesJob
+from collections import OrderedDict
 from confirm_clear import ClearConfirmOverlay
 from confirm_clear import DeleteConfirmOverlay
 from confirm_clear import confirmation_active
@@ -40,7 +41,7 @@ from dock_geometry import reveal_rect
 from drag_artwork import drag_pixmap
 from drag_probe import is_content_mime
 from flickdock_icons import app_icon
-from flickdock_motion import MotionShadow
+from flickdock_motion import MotionShadow, SHELF_SHADOW_ALPHA
 from flickdock_motion import Spring
 from fractions import Fraction
 from native_ui_common import SHELF_HEADER_BUTTON_GAP_PX
@@ -74,7 +75,7 @@ from shelf_ui_common import SHAKE_DISMISS_SECONDS
 from shelf_ui_common import set_ui_style
 from shelf_ui_common import style_menu
 from surface_morph import SurfaceMorph
-from surface_morph import SurfaceSnapshot
+from surface_morph import SurfaceSnapshot, paint_surface_shadow
 from sync_files import DiskWork
 from sync_files import directory_size
 from transfer_visuals import TransferIconLabel
@@ -103,6 +104,24 @@ class _ShelfSurface(RoundedSurfaceFrame):
     def surface_outline(self):
         from native_ui_common import qss_color
         return qss_color(ui_colors(ui_theme.current_theme())['glass_border'])
+
+
+class _SettledShelfShadow(QWidget):
+    """Paint the resting shadow without putting the scroll area in an effect."""
+    def __init__(self, shelf):
+        super().__init__(shelf)
+        self.shelf = shelf
+        self.cache = OrderedDict()
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.hide()
+
+    def paintEvent(self, event):
+        effect = self.shelf.surface_effect
+        painter = QPainter(self)
+        bounds=self.shelf.card.geometry().translated(-self.pos())
+        paint_surface_shadow(painter, QRectF(bounds), self.cache,
+                             effect.blurRadius(), effect.offset(), effect.color())
+        painter.end()
 
 
 class ShelfWindow(QWidget):
@@ -189,6 +208,7 @@ class ShelfWindow(QWidget):
         self._more_menu = None
         self._more_menu_just_closed = False
         self.incoming_drop = False
+        self._dock_drag_reveal = False
         self._intake_preserve_view=False
         self._intake_epoch = 0
         self._intake_stage = 'idle'
@@ -206,11 +226,16 @@ class ShelfWindow(QWidget):
         set_ui_style(self.card, "QFrame#shelfCard {background:transparent;border:0;}")
         # The native host remains transparent; this is the card's rounded
         # shadow, confined to the reserved animation surface margins.
-        self.surface_effect = MotionShadow(self.card, alpha=42,
-            cache_while=lambda:self.expanded and self.presentation._timer.isActive() and not self.incoming_drop and not self.preview_playing)
+        self.surface_effect = MotionShadow(self.card, alpha=SHELF_SHADOW_ALPHA,
+            cache_while=lambda:(self.expanded or sys.platform=='win32' and self._dock_drag_reveal)
+                and self.presentation._timer.isActive() and not self.incoming_drop and not self.preview_playing,
+            live_at_rest=lambda:self.expanded and not self.content_transition_active()
+                and not self.presentation._timer.isActive())
         self.surface_effect.setBlurRadius(20)
         self.surface_effect.setOffset(0, 4)
         self.card.setGraphicsEffect(self.surface_effect)
+        self._settled_shadow = _SettledShelfShadow(self)
+        self._settled_shadow.lower()
         self.presentation = Spring(self, {"sx": 1, "sy": 1, "alpha": 1, "dx": 0, "dy": 0}, self._apply_presentation, motion=self.manager.motion)
         self.presentation.settled.connect(lambda:getattr(self.manager,'_present_update_notice',lambda:None)())
         self._morph_host_active=False
@@ -450,6 +475,7 @@ class ShelfWindow(QWidget):
         return QRect(x,y,bounds.right()-x+1,bounds.bottom()-y+1)
 
     def _prepare_morph_frame(self,origin,target):
+        self._sync_surface_renderer(animated=True)
         if sys.platform=='darwin':self.clearMask()
         snapshot=getattr(self,'_surface_snapshot',None)
         if snapshot is None:
@@ -511,6 +537,7 @@ class ShelfWindow(QWidget):
             self.popup.update_transfer_status()
             self.popup.refresh_cloud_status()
         self.card.show()
+        self._sync_surface_renderer()
         if sys.platform=='darwin':
             from PySide6.QtGui import QRegion
             # Keep the reserved host for animation, but exclude its invisible
@@ -557,6 +584,19 @@ class ShelfWindow(QWidget):
         if not self.geometry().contains(rect):self.setGeometry(rect)
         self.card.setGeometry(rect.x()-self.x()+14,rect.y()-self.y()+7,rect.width()-28,rect.height()-27)
         self._layout_header(self.card.width())
+        self._sync_surface_renderer()
+
+    def _sync_surface_renderer(self, *, animated=False):
+        effect=self.surface_effect
+        steady=(self.expanded and not animated and not self._morph_host_active
+                and effect.sx==effect.sy==1 and effect.dx==effect.dy==0)
+        if effect.isEnabled()==steady:effect.setEnabled(not steady)
+        shadow=self._settled_shadow
+        if steady:
+            shadow.setGeometry(self.card.geometry().adjusted(-20,-16,20,24))
+            if shadow.isHidden():shadow.show()
+            shadow.update()
+        elif not shadow.isHidden():shadow.hide()
 
     def _place_morph_controls(self,snapshot,rect):
         transform=snapshot.presentation_transform(rect)
@@ -654,13 +694,13 @@ class ShelfWindow(QWidget):
         else: self.content.metadata.setdefault(ref,{}).update(result)
         self.refresh(); self.manager.save(); self.manager.update_handles()
 
-    def queue_link_previews(self,refs=None):
+    def queue_link_previews(self,refs=None,*,known_urls=None):
         from shortcut_preview import shortcut_details
         for ref in refs or self.files['permanent']:
             meta=self.content.metadata.setdefault(ref,{})
             if ref in self.resolver.pending_refs:continue
             if meta.get('preview_image') and Path(meta['preview_image']).is_file():continue
-            source=self.content.text(ref)
+            source=(known_urls or {}).get(ref) or self.content.text(ref)
             if not (isinstance(source,str) and re.fullmatch(r'https?://\S+',source,re.IGNORECASE)):
                 details=shortcut_details(ref);source=(details or {}).get('url')
             if not source or meta.get('error'):continue
@@ -702,6 +742,7 @@ class ShelfWindow(QWidget):
 
     def _apply_presentation(self, values):
         self.surface_effect.set_motion(sx=values["sx"], sy=values["sy"], dx=values["dx"], dy=values["dy"])
+        self._sync_surface_renderer()
         snapshot=getattr(self,'_surface_snapshot',None)
         if snapshot is not None and snapshot.active:
             snapshot.refresh_presentation()
@@ -715,6 +756,9 @@ class ShelfWindow(QWidget):
         if (sys.platform!='win32' or previous is None or abs(alpha-previous)>=WINDOW_OPACITY_STEP
                 or (endpoint and alpha!=previous)):
             self.setWindowOpacity(alpha);self._applied_window_opacity=alpha
+        history=getattr(self.manager,'clipboard_history',None)
+        if history is not None:
+            history.follow_shelf_presentation(self,alpha,values)
 
     def toggle_contents(self):
         if self.property('flickdockConfirmationActive'): return
@@ -796,7 +840,7 @@ class ShelfWindow(QWidget):
                 self.popup._pending_content={r:dict(v) for r,v in self.content.pending.items()}
                 self.popup._transfer_titles=titles
                 self.popup.rebuild()
-            self.popup.update_transfer_status()
+            self.popup.update_transfer_status(progress_only=not structural)
             if structural:self.popup.refresh_cloud_status()
         elif self.popup:self.popup._content_dirty=True
         if structural:self.manager.update_handles()
@@ -934,7 +978,8 @@ class ShelfWindow(QWidget):
             popup._render_signature=None;popup.rebuild()
         if hasattr(self,'zones'):self.zones['permanent'].refresh()
 
-    def add_paths(self, mode, refs, *, defer_cloud=False):
+    def add_paths(self, mode, refs, *, defer_cloud=False,direct_drop=False):
+        new_files=[]
         for ref in refs:
             info=None
             if not self.content.is_text(ref):
@@ -945,11 +990,14 @@ class ShelfWindow(QWidget):
             if self.content.exists(value):
                 if info is not None:self.file_metadata.prime(value,info)
                 if value in self.files[mode]: self.files[mode].remove(value)
+                elif direct_drop and info is not None:new_files.append(value)
                 metadata=self.content.metadata.setdefault(value,{})
                 from shelf_content import _format_shelf_timestamp
                 if not _format_shelf_timestamp(metadata.get('added_at')):
                     metadata['added_at']=time.time();metadata['added_at_source']='local'
                 self.files[mode].append(value)
+        direct=getattr(self.manager,'shelf_direct',None)
+        if direct is not None and new_files:direct.mark_drop(new_files)
         self.refresh()
         self.touch()
         if defer_cloud and hasattr(self.manager, 'save_after_intake'):
@@ -958,7 +1006,8 @@ class ShelfWindow(QWidget):
             self.manager.save()
         self.manager.update_handles()
 
-    def import_paths(self,mode,refs,on_committed=None,on_failed=None,*,_checked=False,force_copy=False,_capacity_warning=False):
+    def import_paths(self,mode,refs,on_committed=None,on_failed=None,*,_checked=False,force_copy=False,
+                     _capacity_warning=False,direct_drop=False,keep_reference=False):
         """Cloud capacity never prevents keeping a file on the local shelf."""
         refs=list(refs)
         if not _checked and hasattr(self.manager,'check_cloud_capacity'):
@@ -968,8 +1017,12 @@ class ShelfWindow(QWidget):
                 if insufficient is None or epoch!=self._copy_epoch:
                     if on_failed:on_failed('搁架已切换，本次放入已取消。')
                     return
-                self.import_paths(mode,refs,on_committed,on_failed,_checked=True,force_copy=force_copy,_capacity_warning=insufficient)
+                self.import_paths(mode,refs,on_committed,on_failed,_checked=True,force_copy=force_copy,
+                                  _capacity_warning=insufficient,direct_drop=direct_drop,keep_reference=keep_reference)
             self.manager.check_cloud_capacity(refs,checked);return
+        def store(paths):
+            kwargs={'direct_drop':True} if direct_drop and not _capacity_warning and mode=='permanent' else {}
+            self.add_paths(mode,paths,defer_cloud=on_committed is not None,**kwargs)
         def committed(paths):
             if on_committed:on_committed()
             if _capacity_warning:
@@ -980,8 +1033,8 @@ class ShelfWindow(QWidget):
                 self.manager.show_cloud_capacity_notice(paths);return
             offer=getattr(self.manager,'offer_large_intake',None)
             if offer:offer(paths)
-        if not force_copy and self.manager.settings.capture_mode!='copy':
-            self.add_paths(mode,refs,defer_cloud=on_committed is not None)
+        if not force_copy and (keep_reference or self.manager.settings.capture_mode!='copy'):
+            store(refs)
             committed(refs)
             return
         directory=self.manager.settings.capture_dir
@@ -992,7 +1045,7 @@ class ShelfWindow(QWidget):
             key=os.path.normcase(os.path.abspath(ref))
             if key!=owned and not key.startswith(owned+os.sep):external.append(ref)
         if not external:
-            self.add_paths(mode,refs,defer_cloud=on_committed is not None)
+            store(refs)
             committed(refs)
             return
         job=CopyFilesJob(external,directory,parent=self)
@@ -1008,7 +1061,7 @@ class ShelfWindow(QWidget):
             ref=placeholders.get(value.get('source'))
             if ref in self.content.transfers:self.content.transfers[ref].update(received=value['received'],total=value['total'])
             self.transfer_rates.observe(self.content.transfers)
-            if self.popup and self.popup.isVisible():self.popup.update_transfer_status()
+            if self.popup and self.popup.isVisible():self.popup.update_transfer_status(progress_only=True)
         job.progress.connect(progress)
         self.transfers_updated();self.refresh()
         def done(paths=None,error=''):
@@ -1022,8 +1075,7 @@ class ShelfWindow(QWidget):
                     self.content.metadata[new]={'capture_mode':'copy','original_name':Path(old).name,'owned_root':str(Path(directory).absolute())}
                     if intake_times.get(old) is not None:self.content.metadata[new]['added_at']=intake_times[old]
                 captured=[replacement.get(ref,ref) for ref in refs]
-                self.add_paths(mode,captured,
-                               defer_cloud=on_committed is not None)
+                store(captured)
                 committed(captured)
                 if not on_committed:self.zones[mode].pulse('drop')
             else:
@@ -1135,13 +1187,18 @@ class ShelfWindow(QWidget):
                     if self.content.is_text(ref) and not jobs:self.content.materialize_pasted_text(ref,self.manager.settings.capture_dir)
             except OSError as error:
                 self.status_label.setText('文字文件未能保存：'+str(error));return False
+        self.manager.just_dropped = time.monotonic()
+        if not reveal:
+            # The magnetic surface owns landing feedback. Importing here must
+            # never start, retarget or finish the shelf's window animations.
+            self.import_paths(mode,paths,direct_drop=source=='drop')
+            for ref,url in jobs:self.resolver.resolve(ref,url)
+            return True
         self._cancel_intake()
         epoch=self._intake_epoch
         self._intake_preserve_view=source=='paste' or self.expanded
         self.incoming_drop = True
-        self.manager.just_dropped = time.monotonic()
-        self._silent_intake = not reveal
-        if reveal and (self.visible_state=='hiding' or not self.isVisible()):
+        if self.visible_state=='hiding' or not self.isVisible():
             # On some native drags the mouse-up poll precedes OLE DropEvent.
             # That poll starts the transient shelf's hide animation. Retarget
             # it as soon as this real content drop is accepted, before a copy
@@ -1149,7 +1206,7 @@ class ShelfWindow(QWidget):
             self._show_at(self._dock_target,self.presentation_kind,QPoint())
         self.import_paths(mode,paths,
             on_committed=lambda:self._committed_intake(mode,epoch),
-            on_failed=lambda:self._abort_intake(epoch))
+            on_failed=lambda:self._abort_intake(epoch),direct_drop=source=='drop')
         for ref,url in jobs: self.resolver.resolve(ref,url)
         return True
 
@@ -1169,7 +1226,7 @@ class ShelfWindow(QWidget):
     def _committed_intake(self,mode,epoch):
         """One accepted drop: commit, visible landing, then tuck once."""
         if epoch!=self._intake_epoch or not self.incoming_drop:return
-        if not self.isVisible() and not getattr(self,'_silent_intake',False):
+        if not self.isVisible():
             self._show_at(self._dock_target,self.presentation_kind,QPoint())
         self._intake_mode=mode
         if self.expanded and not self.pinned and not self._intake_preserve_view:
@@ -1212,9 +1269,12 @@ class ShelfWindow(QWidget):
             self.presentation.kick({'sx':-.45,'sy':.65})
         tile.pulse('drop',lambda:self._finish_intake(epoch))
 
-    def accepts_content_drop(self, event):
+    def accepts_content_drop(self, event, *, admitted=False):
         if self.manager.outgoing_drag or self.dragging or confirmation_active(self):
             return False
+        # During OLE DragOver, asking for MIME data can synchronously call the
+        # source process. An accepted DragEnter already proved content support.
+        if admitted:return True
         source = event.source()
         if isinstance(source, QWidget) and (source is self or self.isAncestorOf(source)):
             return False
@@ -1227,7 +1287,8 @@ class ShelfWindow(QWidget):
         zone.set_incoming_drag(active,position,accepted=accepted)
 
     def dragEnterEvent(self,event,*,origin=None):
-        if self.accepts_content_drop(event):
+        self._content_drag_admitted=self.accepts_content_drop(event)
+        if self._content_drag_admitted:
             self.observe_edge_file_move(event,entering=True,origin=origin)
             self.active_mode = "permanent"
             self._highlight_content_drop(True,(origin or self).mapToGlobal(event.position().toPoint()))
@@ -1238,7 +1299,7 @@ class ShelfWindow(QWidget):
             event.ignore()
 
     def dragMoveEvent(self,event,*,origin=None):
-        if self.accepts_content_drop(event):
+        if self.accepts_content_drop(event,admitted=getattr(self,'_content_drag_admitted',False)):
             self.observe_edge_file_move(event,origin=origin)
             self._highlight_content_drop(True,(origin or self).mapToGlobal(event.position().toPoint()))
             self.touch()
@@ -1248,10 +1309,12 @@ class ShelfWindow(QWidget):
             event.ignore()
 
     def dragLeaveEvent(self, event):
+        self._content_drag_admitted=False
         self._highlight_content_drop(False)
         event.accept()
 
     def dropEvent(self,event,*,origin=None):
+        self._content_drag_admitted=False
         accepted=self.accepts_content_drop(event) and self.receive_drop_event(event,"permanent",origin=origin)
         self._highlight_content_drop(False,accepted=accepted)
         if accepted:
@@ -1261,6 +1324,10 @@ class ShelfWindow(QWidget):
             event.ignore()
 
     def observe_edge_file_move(self,event,*,entering=False,origin=None):
+        if entering and self.presentation_kind=='dock' and event.mimeData().hasUrls():
+            self._dock_drag_reveal=True
+            history=getattr(self.manager,'clipboard_history',None)
+            if history is not None:history.hide()
         gate=getattr(self.manager,'edge_file_drag',None)
         if gate is not None:gate.observe_native_move(event,(origin or self).mapToGlobal(event.position().toPoint()),entering=entering)
 
@@ -1338,6 +1405,9 @@ class ShelfWindow(QWidget):
     def _show_at(self, target, kind, offset, reserve=None):
         was_visible = self.isVisible()
         was_hiding=self.visible_state=='hiding'
+        history=getattr(self.manager,'clipboard_history',None)
+        if history is not None and kind=='dock' and not self.expanded and (not was_visible or was_hiding):
+            history.prepare_shelf_reveal()
         self._hide_fallback.stop()
         self.manager.activate_shelf(self)
         self.presentation_kind = kind
@@ -1380,6 +1450,8 @@ class ShelfWindow(QWidget):
         self.touch()
         from ui_transitions import SHELF_REVEAL_RESPONSE_SECONDS,SHELF_REVEAL_DAMPING
         self.presentation.animate({"sx": 1, "sy": 1, "alpha": 1, "dx": 0, "dy": 0},response=SHELF_REVEAL_RESPONSE_SECONDS,damping=SHELF_REVEAL_DAMPING)
+        if history is not None and kind=='dock' and not self.expanded:
+            history.sync(self)
         self.manager.update_handles()
 
     def _raise_for_reveal(self):
@@ -1428,7 +1500,7 @@ class ShelfWindow(QWidget):
         if getattr(self,'_shake_outside_since',None) is None:self._shake_outside_since=now
         return now-self._shake_outside_since>=SHAKE_DISMISS_SECONDS
 
-    def reveal_from_dock(self,*,expanded=False):
+    def reveal_from_dock(self,*,expanded=False,file_drag=False):
         if self.manager.edge_suppressed: return
         offsets={'right':QPoint(30,0),'left':QPoint(-30,0),'top':QPoint(0,-24),'bottom':QPoint(0,24)}
         if self.isVisible():
@@ -1437,8 +1509,10 @@ class ShelfWindow(QWidget):
                 self.hide_immediately()
             else:
                 # A hover return interrupts the dock spring at its current anchor.
+                self._dock_drag_reveal|=file_drag
                 self._show_at(self.visual_geometry().topLeft(),'dock',QPoint())
                 return
+        self._dock_drag_reveal=file_drag
         compact=self._dock_target_rect()
         rect=self._expansion_rect(compact) if expanded else compact
         with self._surface_transaction():
@@ -1461,7 +1535,7 @@ class ShelfWindow(QWidget):
         if self.pinned and not explicit:
             return
         self._hide_fallback.stop()
-        self._dismiss_clipboard_preview()
+        self._dismiss_clipboard_preview(keep_history=True)
         self._cancel_intake()
         self._explicit_hiding = explicit
         if explicit:
@@ -1514,6 +1588,7 @@ class ShelfWindow(QWidget):
         self._release_reveal_level()
         self.visible_state = "hidden"
         self.incoming_drop = False
+        self._dock_drag_reveal = False
         self.expanded = False
         self.expand_button.set_glyph("expand")
         self.status_label.show()
@@ -1525,6 +1600,8 @@ class ShelfWindow(QWidget):
 
     def hover_region_contains(self,point):
         if not self.isVisible(): return False
+        history=getattr(self.manager,'clipboard_history',None)
+        if history is not None and history.contains(point):return True
         dialog=getattr(self.manager,'clipboard_preview_dialog',None)
         if dialog is not None and dialog.isVisible() and dialog.frameGeometry().contains(point):return True
         capacities=[self.zones['permanent'].capacity_button]
@@ -1562,7 +1639,6 @@ class ShelfWindow(QWidget):
         # the compact preview with no visible way to close it.
         if self.presentation_kind=='drag':self.presentation_kind='manual'
         if not self.expanded:self._dismiss_clipboard_preview()
-        if self.popup is not None:self.popup.preview.clear_preview()
         if animate:self._capture_morph_source()
         self._transition_preparing=animate
         self.visible_state = "floating"
@@ -1624,7 +1700,9 @@ class ShelfWindow(QWidget):
     def picker_hold_active(self,now=None):
         return self._file_choosing or (time.monotonic() if now is None else now)<self._picker_return_until
 
-    def _dismiss_clipboard_preview(self):
+    def _dismiss_clipboard_preview(self,*,keep_history=False):
+        history=getattr(self.manager,'clipboard_history',None)
+        if history is not None and not keep_history:history.hide()
         dialog=getattr(self.manager,'clipboard_preview_dialog',None)
         if dialog is not None and dialog.isVisible():dialog.close()
 

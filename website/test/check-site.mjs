@@ -13,10 +13,13 @@ const releases = [...catalog.releases].sort((a,b)=>{
   const left=a.version.split('.').map(Number),right=b.version.split('.').map(Number);
   return right[0]-left[0]||right[1]-left[1]||right[2]-left[2];
 });
-const latest = filename => {
-  const release = releases.find(({version,assets})=>assets.some(asset=>asset.name===filename(version)));
-  assert(release, 'a current release is required for each supported platform');
-  return 'https://download.flickdock.cc.cd/v'+release.version+'/'+filename(release.version);
+const latest = (channel, mac = false) => {
+  const staged = resolve(project, 'public/updates', channel);
+  const feed = JSON.parse(readFileSync(existsSync(staged) ? staged : resolve(project, '../updates', channel), 'utf8'));
+  const filename = mac ? feed.installer.filename.replace(/\.dmg$/, '.pkg') : feed.installer.filename;
+  const release = releases.find(({version}) => version === feed.version);
+  assert(release?.assets.some(asset => asset.name === filename), 'the website installer must belong to the signed channel and archive catalog');
+  return 'https://download.flickdock.cc.cd/v'+feed.version+'/'+filename;
 };
 
 assert.equal(config.name, 'flickdock-site');
@@ -30,8 +33,8 @@ const section = html.slice(html.indexOf('<section id="download"')).split('</sect
 const downloads = [...section.matchAll(/<a[^>]*href="([^"]+)"[^>]*data-installer="([^"]+)"[^>]*>([^<]+)<\/a>/g)];
 assert.equal(downloads.length, 3, 'bottom download area keeps exactly three platform links');
 const installers = Object.fromEntries(downloads.map(match => [match[2], { url: match[1], label: match[3] }]));
-assert.equal(installers.windows.url, latest(version=>'FlickDock-Setup-'+version+'.exe'));
-assert.equal(installers['mac-arm'].url, latest(version=>'FlickDock-'+version+'-macOS-arm64.pkg'));
+assert.equal(installers.windows.url, latest('latest.json'));
+assert.equal(installers['mac-arm'].url, latest('macos-arm64.json', true));
 assert.equal(installers['mac-intel'].url, 'https://gitee.com/rooogerluo/flick-dock-macos-releases-7/releases/download/v1.8.22/FlickDock-1.8.22-macOS-x86_64.pkg');
 assert(installers['mac-intel'].label.includes('已停止更新'));
 assert(section.includes('data-update-guide') && section.includes('设置 → 更新') && section.includes('检查更新'));

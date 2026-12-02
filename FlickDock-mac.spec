@@ -17,6 +17,8 @@ ejs_datas,ejs_binaries,ejs_hidden=collect_all('yt_dlp_ejs')
 yt_datas += collect_data_files('certifi')
 
 assets = [(root / 'assets/ui/qtbase_zh_CN.qm', 'assets/ui')]
+assets += [(root/'assets/ui'/f'edge-demo-{mode}-{theme}.png','assets/ui')
+           for mode in ('compact','expanded') for theme in ('dark','light')]
 assets += [(root / 'assets/models/lid.176.ftz', 'assets/models')]
 assets += [(root/'assets/fonts'/name,'assets/fonts') for name in
            ('JetBrainsMono-Regular.ttf','JetBrainsMono-Medium.ttf')]

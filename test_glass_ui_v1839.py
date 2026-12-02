@@ -1,4 +1,4 @@
-"""Protect the solid page color and scroll edges using isolated Qt widgets."""
+"""Protect the solid page color and crisp scrolling using isolated Qt widgets."""
 import os
 import tempfile
 import unittest
@@ -7,13 +7,13 @@ from unittest.mock import patch
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QTextEdit, QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
 from app_settings import SettingsComboBox, SettingsSurface
-from native_ui_common import colors, qss_color
-from settings_navigation import _blurred_edge, install_smooth_scrolling
+from native_ui_common import colors
+from settings_navigation import install_smooth_scrolling
 
 
 class GlassUiTests(unittest.TestCase):
@@ -45,7 +45,7 @@ class GlassUiTests(unittest.TestCase):
                 popup.close()
                 owner.close()
 
-    def test_popup_edges_follow_popup_color_in_both_themes(self):
+    def test_scrollable_popup_keeps_rounded_frame_and_unblurred_items(self):
         app = QApplication.instance() or QApplication([])
         install_smooth_scrolling(app)
         owner = QWidget()
@@ -64,17 +64,55 @@ class GlassUiTests(unittest.TestCase):
                     surface=p.grab().toImage()
                     self.assertEqual(surface.pixelColor(0,0).alpha(),0)
                     self.assertGreater(surface.pixelColor(p.width()//2,1).alpha(),0)
-                    fade = menu.view()._flickdock_edge_fade
-                    self.assertTrue(fade.isVisible())
-                    image = fade.grab().toImage()
-                    actual = image.pixelColor(image.width() // 2, image.height() - 1)
-                    expected = qss_color(colors(theme)['popup_surface'])
-                    # The last pixel samples halfway inside the gradient.
-                    for actual_channel, expected_channel in zip(actual.getRgb()[:3],expected.getRgb()[:3]):
-                        self.assertLessEqual(abs(actual_channel - expected_channel), 10)
+                    view = menu.view()
+                    bar = view.verticalScrollBar()
+                    self.assertGreater(bar.maximum(), 0)
+                    bar.setValue(bar.maximum() // 2)
+                    QTest.qWait(25)
+                    self.assertFalse(hasattr(view, '_flickdock_edge_fade'))
                     menu.hidePopup()
         finally:
             owner.close()
+
+    def test_language_search_reuses_rounded_surface_and_filters_in_both_themes(self):
+        import ui_theme
+        from native_ui_common import qss_color
+        from translator_store import TranslatorStore
+        from translator_widgets import LanguagePopup
+        from PySide6.QtWidgets import QToolButton
+
+        app=QApplication.instance() or QApplication([])
+        former=ui_theme.current_theme()
+        with tempfile.TemporaryDirectory() as directory:
+            store=TranslatorStore(directory,autoload=False)
+            popup=LanguagePopup(store)
+            try:
+                for theme in ('light','dark'):
+                    with self.subTest(theme=theme):
+                        ui_theme.set_theme(theme)
+                        popup.configure('en',allow_auto=False)
+                        popup.show()
+                        app.processEvents()
+                        search=popup.search
+                        self.assertEqual(search.height(),36)
+                        self.assertGreaterEqual(search.cursorRect().left(),30)
+                        self.assertIn('border:0',search.styleSheet())
+                        frame=search.grab().toImage()
+                        ratio=frame.devicePixelRatio()
+                        self.assertEqual(frame.pixelColor(round((search.width()-12)*ratio),round(18*ratio)),
+                                         qss_color(colors(theme)['input']))
+                        search.setText('日语')
+                        self.assertEqual(popup.list.count(),1)
+                        clear=search.findChild(QToolButton)
+                        self.assertTrue(clear.isVisible())
+                        clear.click()
+                        self.assertEqual(search.text(),'')
+                        self.assertGreater(popup.list.count(),1)
+                        popup.hide()
+            finally:
+                popup.close()
+                store.close()
+                ui_theme.set_theme(former)
 
     def test_direction_combo_shows_all_four_rows_at_the_bottom_of_the_screen(self):
         from native_ui_common import screen_for_widget
@@ -96,64 +134,41 @@ class GlassUiTests(unittest.TestCase):
                 combo.hidePopup()
         finally:host.close()
 
-    def test_edge_blurs_detail_and_preserves_the_clear_boundary(self):
-        source=QImage(220,62,QImage.Format_ARGB32_Premultiplied)
-        source.fill(Qt.white)
-        p=QPainter(source)
-        for x in range(4,220,8):
-            p.fillRect(x,0,3,62,Qt.black)
-        p.end()
-        for top in (True,False):
-            with self.subTest(top=top):
-                rendered=_blurred_edge(source,50,top=top,tone=QColor('white'))
-                middle=rendered.pixelColor(12,16 if top else 33).red()
-                self.assertGreater(middle,100)
-                self.assertLess(middle,245)
-                self.assertLess(rendered.pixelColor(12,49 if top else 0).red(),12)
+    def test_scroll_area_paints_its_content_once_without_an_edge_overlay(self):
+        from PySide6.QtWidgets import QScrollArea
 
-    def test_editor_blur_stays_in_place_and_leaves_the_center_unpainted(self):
-        app=QApplication.instance() or QApplication([])
-        install_smooth_scrolling(app)
-        editor=QTextEdit()
-        editor.setPlainText('\n'.join(f'Text row {row:02} to verify fixed strips' for row in range(90)))
-        editor.resize(420,280)
-        editor.show()
-        try:
-            bar=editor.verticalScrollBar()
-            bar.setValue(bar.maximum()//2)
-            QTest.qWait(80)
-            fade=editor._flickdock_edge_fade
-            self.assertEqual(fade.geometry(),editor.viewport().geometry())
-            self.assertEqual(fade._edge_height(),48)
-            softened=editor.grab().toImage()
-            fade.hide()
-            clear=editor.grab().toImage()
-            self.assertNotEqual(softened.copy(0,0,360,50),clear.copy(0,0,360,50))
-            self.assertEqual(softened.copy(0,105,360,50),clear.copy(0,105,360,50))
-        finally:
-            editor.close()
+        class Content(QWidget):
+            paints = 0
 
-    def test_blur_strength_ramps_up_without_lagging_the_current_scroll_position(self):
-        app=QApplication.instance() or QApplication([])
+            def paintEvent(self, event):
+                self.paints += 1
+                painter = QPainter(self)
+                painter.fillRect(event.rect(), Qt.white)
+                for x in range(0, self.width(), 8):
+                    painter.fillRect(x, 0, 3, self.height(), Qt.black)
+                painter.end()
+
+        app = QApplication.instance() or QApplication([])
         install_smooth_scrolling(app)
-        editor=QTextEdit()
-        editor.setPlainText('\n'.join(f'{row:02}  Render row {row}' for row in range(50)))
-        editor.resize(380,240);editor.show()
+        area = QScrollArea()
+        child = Content()
+        child.resize(200, 600)
+        area.setWidget(child)
+        area.resize(220, 160)
+        area.show()
         try:
-            bar=editor.verticalScrollBar();fade=editor._flickdock_edge_fade
-            strengths=[]
-            for value in (0,4,12,24,32):
-                bar.setValue(value)
-                strengths.append(fade._strengths[0])
-            self.assertEqual(strengths[0],0.)
-            self.assertEqual(strengths[-1],1.)
-            self.assertEqual(strengths,sorted(set(strengths)))
-            first=editor.grab().toImage().copy(0,0,360,70)
-            bar.setValue(53)
-            second=editor.grab().toImage().copy(0,0,360,70)
-            self.assertNotEqual(first,second)
+            bar = area.verticalScrollBar()
+            bar.setValue(bar.maximum() // 2)
+            QTest.qWait(25)
+            child.paints = 0
+            origin = area.viewport().pos()
+            image = area.grab().toImage()
+            self.assertEqual(child.paints, 1)
+            for y in (origin.y() + 2, origin.y() + area.viewport().height() - 3):
+                self.assertEqual(image.pixelColor(origin.x() + 8, y), QColor(Qt.black))
+                self.assertEqual(image.pixelColor(origin.x() + 12, y), QColor(Qt.white))
         finally:
-            editor.close()
+            area.close()
 
     def test_outline_follows_scrolled_cards_and_clears_on_window_deactivation(self):
         from PySide6.QtCore import QEvent, QRectF
@@ -169,7 +184,7 @@ class GlassUiTests(unittest.TestCase):
 
         app=QApplication.instance() or QApplication([])
         reveal=install_border_reveal(app)
-        scroll=QScrollArea();scroll.setProperty('scrollEdgeBlur',False);scroll.resize(280,170)
+        scroll=QScrollArea();scroll.resize(280,170)
         body=QWidget();body.resize(250,520);scroll.setWidget(body)
         first=Card(body);first.setGeometry(10,20,216,70)
         second=Card(body);second.setGeometry(10,280,216,70)
@@ -214,6 +229,7 @@ class OverviewMotionTests(unittest.TestCase):
         fixture=WorkspaceTests()
         fixture.setUp()
         self.addCleanup(fixture.tearDown)
+        self.fixture=fixture
         self.view=fixture.overview()
         self.view.resize(1040,610)
         QTest.qWait(35)
@@ -224,6 +240,23 @@ class OverviewMotionTests(unittest.TestCase):
         spring=patch('native_ui_common.reduced_motion',return_value=False)
         spring.start()
         self.addCleanup(spring.stop)
+
+    def test_old_scope_hover_does_not_cover_the_moving_selection(self):
+        from PySide6.QtGui import QImage
+        view=self.view
+        animation=view.sidebar._selection_animation
+        for before,after in (('all','pinned'),('pinned','uploading'),('uploading','all')):
+            button=view.scope_buttons[before]
+            view.set_scope(after)
+            self.assertTrue(view.sidebar.selection_is_moving())
+            with patch.object(button,'underMouse',return_value=True):
+                image=QImage(button.size(),QImage.Format_ARGB32_Premultiplied)
+                image.fill(Qt.transparent)
+                painter=QPainter(image)
+                button._paint_surface(painter)
+                painter.end()
+            self.assertEqual(image.pixelColor(button.rect().center()).alpha(),0)
+            animation.setCurrentTime(animation.duration())
 
     def test_sidebar_reverses_and_keeps_icon_buttons_usable(self):
         from test_html_native_workspace import until
@@ -296,6 +329,97 @@ class OverviewMotionTests(unittest.TestCase):
         self.assertIsInstance(view._item_widgets[ref],FileRow)
         self.assertIn(ref,view.selected)
         self.assertFalse(motion.mode_from)
+
+    def test_grid_to_list_draws_the_format_before_the_animation_settles(self):
+        from unittest.mock import Mock
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QFontMetricsF, QImage
+        from test_html_native_workspace import until
+
+        path = self.fixture.base / 'format-preview.png'
+        photo = QImage(24, 24, QImage.Format_RGB32)
+        photo.fill(Qt.blue)
+        self.assertTrue(photo.save(str(path)))
+        ref = str(path)
+        self.fixture.shelf.add_paths('permanent', [ref])
+        view = self.view
+        motion = view.item_transitions
+        view.select_item(ref)
+        view.change_view_mode('icons')
+        until(lambda: ref in view._item_widgets and not motion.shared_overlay.isVisible())
+        until(lambda: 'PNG 图像' in view._item_widgets[ref]._detail_text)
+        view.change_view_mode('list')
+        until(lambda: ref in motion.mode_to)
+        start = motion.entry_started
+        for elapsed in (.15, .24, .32):
+            with patch('item_transitions.time.perf_counter', return_value=start+elapsed):
+                pose = next(pose for key,pose,*_ in motion._mode_frames() if key==ref)
+            painter = Mock()
+            pose.summary.paint(painter, pose.bounds.adjusted(8,0,-8,0))
+            self.assertIn('PNG 图像', painter.drawText.call_args.args[1])
+
+        destination = motion.mode_to[ref]
+        summary = destination.summary
+        painter = Mock()
+        summary.paint(painter, destination.bounds.adjusted(8,0,-8,0))
+        self.assertEqual(painter.drawText.call_args.args[1], summary.text)
+        # When the width really cannot fit the description, preserve the format.
+        clipped = QRectF(summary.rect)
+        clipped.setWidth(QFontMetricsF(summary.font).horizontalAdvance('…PNG 图像 · ')+1)
+        summary.paint(painter, clipped)
+        self.assertIn('PNG 图像', painter.drawText.call_args.args[1])
+
+    def test_mode_switch_at_bottom_paints_a_shared_transition_for_many_files(self):
+        from test_html_native_workspace import until
+
+        view=self.view
+        paths=[]
+        for i in range(150):
+            path=self.fixture.base/f'motion-{i:03d}.txt'
+            path.write_text('File preview',encoding='utf-8')
+            paths.append(str(path))
+        view.shelf.add_paths('permanent',paths)
+        bar=view.scroll.verticalScrollBar()
+        until(lambda:bar.maximum()>5000)
+        bar.setValue(bar.maximum())
+        until(lambda:not view._visible_queue)
+        ref=view.visible_refs()[-1]
+        self.assertIn(ref,view._item_widgets)
+        view.select_item(ref)
+        motion=view.item_transitions
+        for button in (view.view_grid,view.view_list):
+            with patch.object(motion,'draw_mode',wraps=motion.draw_mode) as painted:
+                button.click()
+                until(lambda:ref in motion.mode_from and ref in motion.mode_to)
+                until(lambda:painted.call_count>=3)
+                self.assertTrue(motion.shared_overlay.isVisible())
+                until(lambda:not motion.timer.isActive())
+            self.assertFalse(motion.shared_overlay.isVisible())
+            self.assertIn(ref,view.selected)
+            tile=view._item_widgets[ref]
+            self.assertTrue(view.scroll.viewport().rect().intersects(
+                tile.rect().translated(tile.mapTo(view.scroll.viewport(),QPoint()))))
+
+    def test_file_click_keeps_hit_bounds_and_updates_the_preview_once(self):
+        from test_html_native_workspace import until
+
+        view=self.view
+        ref=view.visible_refs()[0]
+        for mode in ('list','icons'):
+            view.change_view_mode(mode)
+            until(lambda:not view.item_transitions.timer.isActive())
+            row=view._item_widgets[ref]
+            before=row.geometry()
+            with patch.object(view,'restore_selected_preview',wraps=view.restore_selected_preview) as preview:
+                QTest.mousePress(row,Qt.LeftButton,pos=row.rect().center())
+                self.assertIn(ref,view.selected)
+                self.assertIsNone(row.graphicsEffect())
+                self.assertEqual(row.geometry(),before)
+                preview.assert_called_once()
+                QTest.mouseRelease(row,Qt.LeftButton,pos=row.rect().center())
+            QTest.mouseClick(row,Qt.LeftButton,pos=row.rect().center())
+            self.assertNotIn(ref,view.selected)
+            self.assertEqual(row.geometry(),before)
 
     def test_light_pinned_card_glyph_contrasts_on_selected_card(self):
         from native_ui_common import colors

@@ -38,7 +38,7 @@ PRESET_UPDATES={(key,label,prompt):updated for (key,label,prompt),(_,_,updated) 
 
 def defaults():
     return dict(schema_version=1, source='auto', target='en', debounce_ms=400,
-                live=True, pinned=False, tts_rate=1., tts_pitch=1., tts_voices={'source':{},'target':{}}, tts_auto=False,
+                live=False, pinned=False, tts_rate=1., tts_pitch=1., tts_voices={'source':{},'target':{}}, tts_auto=False,
                 favorites=['zh', 'en', 'ja'], source_favorites=['zh', 'en', 'ja'], recent=['en', 'zh', 'ja', 'ko'],
                 presets=[dict(id=key, label=label, instruction=prompt) for key, label, prompt in DEFAULT_PRESETS],
                 glossary=['FlickDock'], history=[])

@@ -8,34 +8,45 @@ path/metadata only while the original reference is still retained.
 from __future__ import annotations
 
 import base64
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
+import logging
+import queue
 import re
 import sys
+import threading
+import weakref
 from typing import Callable
 from urllib.parse import unquote, unquote_to_bytes, urlsplit
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QSize, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QImageReader
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest, QSslSocket
 from PySide6.QtSvg import QSvgRenderer
+
+from download_writer import _DiskPool
 
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
 TIMEOUT_MS = 15_000
 MAX_REDIRECTS = 5
+PREVIEW_WORKERS = 2
+QUEUE_RETRY_MS = 50
+_preview_pool = _DiskPool(PREVIEW_WORKERS, "FlickDock link preview")
+LOG = logging.getLogger(__name__)
 
 
 def _web_url(value: str, base: str = "", *, allow_data: bool = True) -> str | None:
     if not isinstance(value, str):
         return None
     value = value.strip()
-    if not value or any(ord(char) < 32 for char in value):
+    if not value or (not value.isprintable() and re.search(r"[\x00-\x1f]", value)):
         return None
-    if allow_data and value.lower().startswith("data:image/"):
+    if allow_data and value[:11].lower() == "data:image/":
         return value
     url = QUrl(value)
     if base and url.isRelative():
@@ -226,11 +237,93 @@ class _Job:
     redirects: int = 0
     phase: str = "primary"
     result: dict = field(default_factory=dict)
-    created_paths: list[Path] = field(default_factory=list)
+    cancelled: threading.Event = field(default_factory=threading.Event)
+    future: Future | None = None
+    final_url: str = ""
+    unpublished_path: Path | None = None
 
 
-class _Removed(Exception):
-    pass
+class _PreparedSignal(QObject):
+    done = Signal(str, object, object, object)
+
+
+class _StagedImage:
+    """One worker-owned partial, transferred to the GUI for the final rename."""
+    def __init__(self, path, partial):
+        self.path, self.partial = path, partial
+        # A queued completion can be destroyed with its QObject before delivery.
+        self.discard = weakref.finalize(self, partial.unlink, missing_ok=True)
+
+    def publish(self):
+        self.partial.replace(self.path)
+        self.discard.detach()
+        return self.path
+
+
+def _stage_image(directory, data, extension, source):
+    directory = directory.resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    stem = unquote(Path(urlsplit(source).path).stem) if source[:5].lower() != "data:" else "网页图片"
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem).strip(" .")[:70] or "网页图片"
+    if stem.upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}:
+        stem = "图片_" + stem
+    path = directory / f"{stem}-{uuid4().hex[:10]}{extension}"
+    partial = path.with_suffix(path.suffix + ".part")
+    stream = partial.open("xb")
+    staged = _StagedImage(path, partial)
+    try:
+        with stream:
+            stream.write(data)
+    except BaseException:
+        staged.discard()
+        raise
+    return staged
+
+
+def _data_body(url, limit, consumed):
+    encoding_factor = 4 / 3 if ";base64," in url[:200].lower() else 3
+    if len(url) > int(limit * encoding_factor) + 4096:
+        raise ValueError("图片超过 20 MB 下载限制，已保留原内容")
+    header, encoded = url.split(",", 1)
+    media_type = header[5:].split(";", 1)[0].lower()
+    if not media_type.startswith("image/"):
+        raise ValueError("不支持的数据图片")
+    if not url.isprintable() and re.search(r"[\x00-\x1f]", url):
+        raise ValueError("链接格式不支持，已保留原内容")
+    raw = unquote_to_bytes(encoded)
+    if ";base64" in header.lower():
+        raw = base64.b64decode(raw.translate(None, b" \t\r\n\v\f"), validate=True)
+    if len(raw) + consumed > limit:
+        raise ValueError("图片超过 20 MB 下载限制")
+    return raw, media_type
+
+
+def _prepare_body(directory, body, content_type, source, final_url, cover, cancel):
+    """Parse on the worker. A result is either a staged image or page metadata and its cover."""
+    if cancel.is_set():
+        return None
+    image = _image_bytes(body, content_type)
+    if image and not cancel.is_set():
+        return _stage_image(directory, image[0], image[1], final_url)
+    if cancel.is_set():
+        return None
+    if cover:
+        raise ValueError("网页封面无法预览")
+    prefix = body.lstrip()[:1024].lower()
+    if not ("text/html" in content_type or "application/xhtml" in content_type
+            or any(marker in prefix for marker in (b"<!doctype html", b"<html", b"<head", b"<meta"))):
+        raise ValueError("此链接没有可预览的图片或网页，已保留原链接")
+    page = _PageParser()
+    page.feed(_decode_html(body, content_type))
+    title = page.meta.get("og:title") or page.meta.get("twitter:title") or page.title
+    description = page.meta.get("og:description") or page.meta.get("description") or page.meta.get("twitter:description") or ""
+    host = QUrl(final_url).host()
+    result = {"kind": "link", "title": (title or host or "网页链接")[:500],
+              "description": description[:2000], "source_url": source,
+              "final_url": final_url, "site_name": page.meta.get("og:site_name", host)[:300],
+              "error": ""}
+    cover_url = page.meta.get("og:image") or page.meta.get("twitter:image") or page.meta.get("twitter:image:src")
+    return result, _web_url(cover_url, final_url) if cover_url else None
 
 
 class ContentResolver(QObject):
@@ -255,6 +348,23 @@ class ContentResolver(QObject):
         self.network = QNetworkAccessManager(self)
         self._jobs: dict[str, _Job] = {}
         self._closed = False
+        # Admission precedes network reads: only these jobs may own response bodies.
+        # A cancelled running worker keeps its slot until it releases its bytes.
+        self._active_tokens = set()
+        self._queued = {}
+        self._start_timer = QTimer(self)
+        self._start_timer.setSingleShot(True)
+        self._start_timer.timeout.connect(self._start_queued)
+        self._waiting = {}
+        # Unparented sender stays alive through a running worker. Qt disconnects
+        # the bound receiving slot automatically when the resolver is destroyed.
+        self._prepared = _PreparedSignal()
+        self._prepared.done.connect(self._accept_body, Qt.QueuedConnection)
+        self._retry = QTimer(self)
+        self._retry.setSingleShot(True)
+        self._retry.timeout.connect(self._submit_waiting)
+        if parent is not None:
+            parent.destroyed.connect(self.close)
 
     @property
     def pending_refs(self):
@@ -281,27 +391,47 @@ class ContentResolver(QObject):
             self.on_changed(ref)
         # Even data URIs and invalid URLs complete asynchronously, after the
         # owner has finished inserting its native URL placeholder.
-        QTimer.singleShot(0, lambda: self._start(job, str(url)))
+        if self._jobs.get(ref) is job:
+            self._queued[ref] = job
+            self._schedule_start()
         return True
+
+    def _schedule_start(self):
+        if self._queued and len(self._active_tokens) < PREVIEW_WORKERS and not self._start_timer.isActive():
+            self._start_timer.start(0)
+
+    def _start_queued(self):
+        while self._queued and len(self._active_tokens) < PREVIEW_WORKERS:
+            ref = next(iter(self._queued))
+            job = self._queued.pop(ref)
+            self._active_tokens.add(job.cancelled)
+            self._start(job, job.source)
+
+    def _release_slot(self, token):
+        self._active_tokens.discard(token)
+        self._schedule_start()
 
     def _live(self, job):
         if self._jobs.get(job.ref) is not job:
             return False
         if not self._retained(job.ref):
-            self.cancel(job.ref)
+            if self._jobs.get(job.ref) is job:
+                self.cancel(job.ref)
             return False
-        return True
+        return self._jobs.get(job.ref) is job
 
     def _start(self, job, value):
         if not self._live(job):
             return
-        url = _web_url(value)
-        if not url:
-            self._error(job, "链接格式不支持，已保留原内容")
-        elif url.lower().startswith("data:image/"):
-            self._data_image(job, url)
-        else:
+        value = value.strip()
+        if value[:11].lower() == "data:image/":
+            self._process_body(job, None, "", value)
+            return
+        url = _web_url(value, allow_data=False)
+        if url:
             self._request(job, QUrl(url))
+        else:
+            self._error(job, "链接格式不支持，已保留原内容")
 
     def _request(self, job, url):
         if not self._live(job):
@@ -355,7 +485,7 @@ class ContentResolver(QObject):
         final_url = reply.url().toString()
         content_type = bytes(reply.rawHeader("Content-Type")).decode("ascii", errors="ignore").lower()
         error = reply.error()
-        body = bytes(job.body)
+        body, job.body = job.body, bytearray()
         job.reply = None
         reply.deleteLater()
         if target is not None and not QUrl(target).isEmpty() and status in (301, 302, 303, 307, 308):
@@ -371,103 +501,98 @@ class ContentResolver(QObject):
             return
         self._process_body(job, body, content_type, final_url)
 
-    def _data_image(self, job, url):
-        encoding_factor = 4 / 3 if ";base64," in url[:200].lower() else 3
-        if len(url) > int(self.max_download_bytes * encoding_factor) + 4096:
-            self._error(job, "图片超过 20 MB 下载限制，已保留原内容")
-            return
-        try:
-            header, encoded = url.split(",", 1)
-            media_type = header[5:].split(";", 1)[0].lower()
-            if not media_type.startswith("image/"):
-                raise ValueError("不支持的数据图片")
-            raw = unquote_to_bytes(encoded)
-            body = base64.b64decode(re.sub(br"\s+", b"", raw), validate=True) if ";base64" in header.lower() else raw
-            if len(body) + job.total > self.max_download_bytes:
-                raise ValueError("图片超过 20 MB 下载限制")
-            job.total += len(body)
-            self._process_body(job, body, media_type, url)
-        except (ValueError, TypeError) as ex:
-            self._error(job, str(ex) or "数据图片无法读取，已保留原内容")
-
     def _process_body(self, job, body, content_type, final_url):
+        try:
+            directory = Path(self.capture_dir_callable())
+        except (OSError, ValueError) as error:
+            self._error(job, str(error))
+            return
         if not self._live(job):
             return
-        try:
-            image = _image_bytes(body, content_type)
-            if image:
-                path = self._write_image(job, image[0], image[1], final_url)
-                if job.phase == "cover":
-                    job.result["preview_image"] = str(path)
-                    self._finish(job, job.result)
-                else:
-                    self._finish(job, {"kind": "image", "path": str(path),
-                                       "title": path.name, "source_url": job.source,
-                                       "final_url": final_url, "error": ""})
+        ref, token, signal = job.ref, job.cancelled, self._prepared
+        source, cover = job.source, job.phase == "cover"
+        limit, consumed = self.max_download_bytes, job.total
+        job.final_url = final_url
+
+        def prepare():
+            result, extra_bytes, problem = None, 0, None
+            try:
+                if not token.is_set():
+                    if body is None:
+                        payload, media_type = _data_body(final_url, limit, consumed)
+                        extra_bytes = len(payload)
+                    else:
+                        payload, media_type = bytes(body), content_type
+                    result = _prepare_body(directory, payload, media_type, source, final_url, cover, token)
+            except (OSError, ValueError) as error:
+                problem = str(error) or "内容暂时无法预览，已保留原链接"
+            except Exception:
+                LOG.exception("Content preview worker failed")
+                problem = "内容暂时无法预览，已保留原链接"
+            if token.is_set() and isinstance(result, _StagedImage):
+                result.discard()
+                result = None
+            signal.done.emit(ref, token, (result, extra_bytes), problem)
+
+        self._waiting[ref] = prepare
+        self._submit_waiting()
+
+    def _submit_waiting(self):
+        while self._waiting:
+            ref = next(iter(self._waiting))
+            try:
+                self._jobs[ref].future = _preview_pool.submit(self._waiting[ref])
+            except queue.Full:
+                if not self._retry.isActive():
+                    self._retry.start(QUEUE_RETRY_MS)
+                return
+            del self._waiting[ref]
+        self._retry.stop()
+
+    @Slot(str, object, object, object)
+    def _accept_body(self, ref, token, payload, error):
+        result, extra_bytes = payload
+        job = self._jobs.get(ref)
+        if job is not None and job.cancelled is token:
+            job.future = None
+        if job is None or job.cancelled is not token or not self._live(job):
+            if isinstance(result, _StagedImage):
+                result.discard()
+            self._release_slot(token)
+            return
+        job.total += extra_bytes
+        if error is not None:
+            self._error(job, error)
+        elif isinstance(result, _StagedImage):
+            try:
+                path = result.publish()
+                job.unpublished_path = path
+            except OSError as problem:
+                result.discard()
+                self._error(job, str(problem))
                 return
             if job.phase == "cover":
-                self._error(job, "网页封面无法预览")
-                return
-            prefix = body.lstrip()[:1024].lower()
-            if ("text/html" in content_type or "application/xhtml" in content_type
-                    or any(marker in prefix for marker in (b"<!doctype html", b"<html", b"<head", b"<meta"))):
-                self._webpage(job, body, content_type, final_url)
+                job.result["preview_image"] = str(path)
+                self._finish(job, job.result)
             else:
-                self._error(job, "此链接没有可预览的图片或网页，已保留原链接")
-        except _Removed:
-            self.cancel(job.ref)
-        except (OSError, ValueError) as ex:
-            self._error(job, str(ex) or "内容暂时无法预览，已保留原链接")
-
-    def _webpage(self, job, body, content_type, final_url):
-        page = _PageParser()
-        page.feed(_decode_html(body, content_type))
-        title = page.meta.get("og:title") or page.meta.get("twitter:title") or page.title
-        description = page.meta.get("og:description") or page.meta.get("description") or page.meta.get("twitter:description") or ""
-        host = QUrl(final_url).host()
-        job.result = {"kind": "link", "title": (title or host or "网页链接")[:500],
-                      "description": description[:2000], "source_url": job.source,
-                      "final_url": final_url, "site_name": page.meta.get("og:site_name", host)[:300],
-                      "error": ""}
-        cover = page.meta.get("og:image") or page.meta.get("twitter:image") or page.meta.get("twitter:image:src")
-        cover_url = _web_url(cover, final_url) if cover else None
-        if cover_url:
-            job.phase, job.redirects = "cover", 0
-            self._start(job, cover_url)
+                self._finish(job, {"kind": "image", "path": str(path), "title": path.name,
+                                   "source_url": job.source, "final_url": job.final_url, "error": ""})
         else:
-            self._finish(job, job.result)
-
-    def _write_image(self, job, body, extension, source):
-        if not self._live(job):
-            raise _Removed()
-        directory = Path(self.capture_dir_callable())
-        if not self._retained(job.ref):
-            raise _Removed()
-        directory.mkdir(parents=True, exist_ok=True)
-        stem = unquote(Path(urlsplit(source).path).stem) if not source.startswith("data:") else "网页图片"
-        stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", stem).strip(" .")[:70] or "网页图片"
-        if stem.upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}:
-            stem = "图片_" + stem
-        path = directory / f"{stem}-{uuid4().hex[:10]}{extension}"
-        partial = path.with_suffix(path.suffix + ".part")
-        try:
-            if not self._retained(job.ref):
-                raise _Removed()
-            partial.write_bytes(body)
-            if not self._retained(job.ref):
-                raise _Removed()
-            partial.replace(path)
-        finally:
-            if partial.exists():
-                partial.unlink()
-        job.created_paths.append(path)
-        return path.resolve()
+            job.result, cover_url = result
+            if cover_url:
+                job.phase, job.redirects = "cover", 0
+                self._start(job, cover_url)
+            else:
+                self._finish(job, job.result)
 
     def _error(self, job, message):
         if not self._live(job):
             return
-        result = dict(job.result) if job.phase == "cover" else {
-            "kind": "link", "title": QUrl(job.source).host() or "网页链接", "source_url": job.source}
+        if job.phase == "cover":
+            result = dict(job.result)
+        else:
+            host = "" if job.source.strip()[:5].lower() == "data:" else QUrl(job.source).host()
+            result = {"kind": "link", "title": host or "网页链接", "source_url": job.source}
         result["error"] = message
         self._finish(job, result)
 
@@ -475,6 +600,7 @@ class ContentResolver(QObject):
         if not self._live(job):
             return
         self._jobs.pop(job.ref, None)
+        job.unpublished_path = None
         self._dispose(job)
         self.resolved.emit(job.ref, dict(result))
         if self.on_ready:
@@ -483,6 +609,13 @@ class ContentResolver(QObject):
             self.on_changed(job.ref)
 
     def _dispose(self, job):
+        job.cancelled.set()
+        self._queued.pop(job.ref, None)
+        self._waiting.pop(job.ref, None)
+        if job.future is None:
+            self._release_slot(job.cancelled)
+        if not self._waiting:
+            self._retry.stop()
         job.timer.stop()
         job.timer.deleteLater()
         if job.reply is not None:
@@ -497,11 +630,8 @@ class ContentResolver(QObject):
         if job is None:
             return False
         self._dispose(job)
-        for path in job.created_paths:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        if job.unpublished_path is not None:
+            job.unpublished_path.unlink(missing_ok=True)
         return True
 
     def cancel_all(self):
@@ -511,3 +641,4 @@ class ContentResolver(QObject):
     def close(self):
         self._closed = True
         self.cancel_all()
+        self._start_timer.stop()

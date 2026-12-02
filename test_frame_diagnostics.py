@@ -35,9 +35,9 @@ class FrameDiagnosticsTests(unittest.TestCase):
             self.assertFalse(hasattr(self.window,'_flickdock_frame_trace'))
 
     def test_refresh_validation_and_aggregate_drop_counts(self):
-        for value in (None,0,23,361,float('nan'),float('inf'),'invalid'):
+        for value in (None,0,-1,float('nan'),float('inf'),'invalid'):
             self.assertIsNone(normalize_refresh_rate(value))
-        for value in (24,60,90,120,144,165,240,360):
+        for value in (23,24,60,90,119.88,120,144,165,240,360,480):
             self.assertEqual(normalize_refresh_rate(value),float(value))
         now=[0.];sink=_Sink();trace=FrameTrace(self.window,writer=sink,clock=lambda:now[0])
         try:
@@ -46,12 +46,16 @@ class FrameDiagnosticsTests(unittest.TestCase):
             for index in range(60):
                 now[0]+=3/120 if index==30 else 1/120
                 trace.paint('frame',2.)
-                trace.update_request('expand');trace.dispatched()
+                trace.update_request('expand');trace.dispatch_cost(1.,3);trace.dispatched()
             self.assertEqual(len(sink.records),1)
             record=sink.records[0]
             self.assertEqual(record['phase'],'expand')
             self.assertEqual(record['frames'],60)
             self.assertEqual(record['paint_frame_ms']['p95'],2.)
+            self.assertEqual(record['animation_dispatch_ms']['p99'],1.)
+            self.assertEqual(record['peak_active_animations'],3)
+            self.assertEqual(record['paint_calls'],60)
+            self.assertIsNone(record['presented_fps'])
             self.assertAlmostEqual(record['update_interval_ms']['p50'],1000/120,places=2)
             self.assertEqual(record['dropped_frames'],2)
             self.assertGreater(record['drop_rate'],0)

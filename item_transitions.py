@@ -1,13 +1,14 @@
 """Short, interruptible item exits; no data ownership or native window resize."""
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from functools import lru_cache
 
 from PySide6.QtCore import QEvent, QEasingCurve, QObject, QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontInfo, QFontMetricsF, QPainter, QPainterPath, QPen, QPixmap, QRegion
-from PySide6.QtWidgets import QGraphicsEffect,QWidget
+from PySide6.QtWidgets import QWidget
 from shiboken6 import isValid
 from ui_transitions import CARD_REBOUND_SPRING, spring_progress
 
@@ -19,25 +20,26 @@ def _curve(kind):
     return curve
 
 
-class _EntryEffect(QGraphicsEffect):
-    """Move the entire visible file viewport together, without changing hit bounds."""
-    def __init__(self,parent,owner=None):
-        super().__init__(parent);self.progress=1.;self.owner=owner
+class _SharedItemsOverlay(QWidget):
+    """Paint the shared files above the viewport without compositing its subtree."""
+    def __init__(self,owner):
+        super().__init__(owner.scroll)
+        self.owner=owner
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
+        self.hide()
 
-    def set_progress(self,value):
-        self.progress=max(0.,min(1.,float(value)));self.update()
+    def sync_geometry(self):
+        self.setGeometry(self.owner.scroll.viewport().geometry())
+        self.raise_()
 
-    def boundingRectFor(self,rect):return rect.adjusted(0,0,0,4)
-
-    def draw(self,painter):
-        if self.owner is not None and self.owner.mode_from:
-            self.owner.draw_mode(painter)
-            return
-        # drawSource() may restore painter state for QWidget sources; paint a
-        # logical-coordinate pixmap so translation and opacity actually apply.
-        offset=QPoint();source=self.sourcePixmap(Qt.LogicalCoordinates,offset,QGraphicsEffect.PixmapPadMode.NoPad)
-        painter.save();painter.setOpacity(.45+.55*self.progress)
-        painter.drawPixmap(QPointF(offset)+QPointF(0,4*(1-self.progress)),source);painter.restore()
+    def paintEvent(self,event):
+        trace=getattr(self.window(),'_flickdock_frame_trace',None)
+        started=time.perf_counter() if trace is not None else None
+        painter=QPainter(self)
+        self.owner.draw_mode(painter)
+        painter.end()
+        if started is not None:trace.paint('frame',(time.perf_counter()-started)*1000)
 
 
 class _Exits(QWidget):
@@ -67,6 +69,7 @@ class SharedText:
     font: QFont
     ink: QColor
     align: float=0.
+    elide: Qt.TextElideMode=Qt.ElideRight
     _pixels: int=field(init=False,repr=False,compare=False)
 
     def __post_init__(self):
@@ -77,14 +80,19 @@ class SharedText:
         pixels=max(1,round(_between(self._pixels,other._pixels,t)))
         font=other.font if other.font.pixelSize()==pixels else _transition_font(other.font,pixels)
         return SharedText(_rect_between(self.rect,other.rect,t).translated(offset),other.text if t>=.5 else self.text,
-                          font,_ink_between(self.ink,other.ink,t),_between(self.align,other.align,t))
+                          font,_ink_between(self.ink,other.ink,t),_between(self.align,other.align,t),
+                          other.elide if t>=.5 else self.elide)
 
     def paint(self,painter,available):
         rect=self.rect.intersected(available)
         if not self.text or rect.isEmpty():return
         metrics=_transition_metrics(self.font)
-        value=metrics.elidedText(self.text,Qt.ElideRight,rect.width())
-        left=rect.left()+(rect.width()-metrics.horizontalAdvance(value))*self.align
+        # Font advances are fractional. Flooring the box first can elide a
+        # complete string even at its exact destination width.
+        value,width=_transition_text(self.font,self.text,math.ceil(rect.width()),self.elide)
+        if width>rect.width():
+            value,width=_transition_text(self.font,self.text,math.floor(rect.width()),self.elide)
+        left=rect.left()+(rect.width()-width)*self.align
         baseline=self.rect.center().y()+(metrics.ascent()-metrics.descent())/2
         painter.setFont(self.font);painter.setPen(self.ink)
         painter.drawText(QPointF(left,baseline),value)
@@ -100,6 +108,15 @@ def _transition_font(base,pixels):
 @lru_cache(maxsize=96)
 def _transition_metrics(font):
     return QFontMetricsF(font)
+
+
+@lru_cache(maxsize=512)
+def _transition_text(font,text,width,mode):
+    metrics=_transition_metrics(font)
+    natural_width=metrics.horizontalAdvance(text)
+    if natural_width<=width:return text,natural_width
+    elided=metrics.elidedText(text,mode,width)
+    return elided,metrics.horizontalAdvance(elided)
 
 
 @dataclass(frozen=True)
@@ -228,13 +245,15 @@ class ItemTransitions(QObject):
         self.scroll,self.body=scroll,body
         self.fade=_curve('out');self.move=_curve('move')
         self.ghosts=[];self.moves={};self.generation=0
-        self.entry_effect=None;self.entry_started=None;self.entry_pending=False
+        self.entry_started=None;self.entry_pending=False
         self.mode_from={};self.mode_to={};self.mode='view'
         self.layout_pending=False
         self.overlay=_Exits(self)
+        self.shared_overlay=_SharedItemsOverlay(self)
         body.destroyed.connect(self.overlay.deleteLater)
+        body.destroyed.connect(self.shared_overlay.deleteLater)
         from display_frames import FramePulse
-        self.timer=FramePulse(self);self.timer.timeout.connect(self._tick)
+        self.timer=FramePulse(self,follow_refresh_rate=True);self.timer.timeout.connect(self._tick)
         # The app-level wheel router can consume a wheel event before the
         # viewport filter sees it. Stop entrance effects before that first step.
         self.scroll._flickdock_before_scroll=self.finish
@@ -248,6 +267,8 @@ class ItemTransitions(QObject):
 
     def eventFilter(self,watched,event):
         if event.type() in (QEvent.Wheel,QEvent.KeyPress,QEvent.TouchBegin):self.finish()
+        elif event.type() in (QEvent.Resize,QEvent.Move) and not self.shared_overlay.isHidden():
+            self.shared_overlay.sync_geometry()
         return super().eventFilter(watched,event)
 
     def _scrolled(self,*_):
@@ -281,27 +302,32 @@ class ItemTransitions(QObject):
     def prepare_entrance(self,*,enabled,mode_source=None,mode='view'):
         from ui_transitions import motion_allowed
         if not enabled or not motion_allowed():return False
-        viewport=self.scroll.viewport()
-        if self.entry_effect is None:
-            if viewport.graphicsEffect() is not None:return False
-            self.entry_effect=_EntryEffect(viewport,self);viewport.setGraphicsEffect(self.entry_effect)
         self.mode_from=mode_source or {}
         self.mode_to={}
         self.mode=mode
-        self.entry_effect.set_progress(0);self.entry_effect.setEnabled(True)
         self.entry_pending=True;self.entry_started=None
+        self.shared_overlay.sync_geometry()
+        self.shared_overlay.show()
         return True
 
     def enter(self,widgets=None):
         if not self.entry_pending:return
-        if self.mode_from:self.mode_to=self._visible_tiles(widgets or {})
+        self.mode_to=self._visible_tiles(widgets or {})
         self.entry_pending=False;self.entry_started=time.perf_counter();self.timer.start()
+
+    def _shared_motion(self):
+        return bool(self.mode_from) and self.mode in ('view','sort')
 
     def _mode_frames(self):
         if self.entry_started is None:
             for ref,pose in self.mode_from.items():yield ref,pose,1.,0.
             return
         t=max(0.,time.perf_counter()-self.entry_started)
+        if not self._shared_motion():
+            fraction=self.fade.valueForProgress(min(1.,t/self.duration))
+            for ref,pose in self.mode_to.items():
+                yield ref,pose,.45+.55*fraction,4*(1-fraction)
+            return
         def shape_at(delay):
             return max(0.,min(1.04,spring_progress(max(0.,t-delay),240,21)))
         def move_at(delay):
@@ -343,8 +369,7 @@ class ItemTransitions(QObject):
     def _finish_entrances(self):
         self.entry_started=None;self.entry_pending=False
         self.mode_from={};self.mode_to={}
-        if self.entry_effect is not None and isValid(self.entry_effect):
-            self.entry_effect.set_progress(1);self.entry_effect.setEnabled(False)
+        if not self.shared_overlay.isHidden():self.shared_overlay.hide()
 
     def remove(self,widgets,*,enabled):
         from ui_transitions import motion_allowed
@@ -390,10 +415,11 @@ class ItemTransitions(QObject):
 
     def _tick(self):
         now=time.perf_counter()
-        if self.entry_started is not None and self.entry_effect is not None and isValid(self.entry_effect):
-            progress=min(1,max(0,(now-self.entry_started)/(self.MODE_DURATION if self.mode_from else self.duration)))
-            self.entry_effect.set_progress(self.fade.valueForProgress(progress))
+        if self.entry_started is not None:
+            duration=self.MODE_DURATION if self._shared_motion() else self.duration
+            progress=min(1,max(0,(now-self.entry_started)/duration))
             if progress>=1:self._finish_entrances()
+            else:self.shared_overlay.update()
         for ref,(widget,origin,target,started) in tuple(self.moves.items()):
             if not isValid(widget):self.moves.pop(ref,None);continue
             progress=min(1,max(0,(now-started)/self.duration))

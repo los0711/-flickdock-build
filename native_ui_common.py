@@ -7,6 +7,7 @@ specified by that document.
 from __future__ import annotations
 import re
 import math
+from functools import lru_cache
 
 import sys
 import os
@@ -355,17 +356,26 @@ _RE_FONT_SIZE=re.compile(r'(font-size\s*:\s*)(\d+)(px)')
 _RE_FONT_SHORT_S=re.compile(r'(font\s*:\s*(?:[1-9]00\s+)?)(\d+)(px)')
 
 
-def readable_qss(source):
+def readable_qss(source, *, compact=False):
     """Apply the shared type scale and reduce emphasis once per stylesheet."""
+    return _readable_qss(source,sys.platform=='win32',compact)
+
+
+@lru_cache(maxsize=512)
+def _readable_qss(source,windows,compact):
     if 'flickdock-readable-type' in source:return source
     def weight(match):
         value=match[2].lower()
         return match[1]+str(_ui_weight(700 if value=='bold' else 400 if value=='normal' else int(value)))
     source=_RE_FONT_WEIGHT.sub(weight,source)
     source=_RE_FONT_SHORT_W.sub(weight,source)
-    if sys.platform == 'win32':
-        source=_RE_FONT_SIZE.sub(lambda m:m[1]+str(readable_size(m[2]))+m[3],source)
-        source=_RE_FONT_SHORT_S.sub(lambda m:m[1]+str(readable_size(m[2]))+m[3],source)
+    if windows or compact:
+        def resize(match):
+            size=int(match[2])
+            if windows:size+=1 if size>=12 else 2
+            return match[1]+str(max(1,size-int(compact)))+match[3]
+        source=_RE_FONT_SIZE.sub(resize,source)
+        source=_RE_FONT_SHORT_S.sub(resize,source)
     return source+'\n/* flickdock-readable-type */'
 
 
@@ -506,7 +516,7 @@ class RoundedPopupBackdrop(QWidget):
         painter.end()
 
 
-def prepare_combo_popup(popup, view, colors, *, margin):
+def prepare_combo_popup(popup, view, colors, *, margin, highlight_insets=None):
     """Paint the native combo backing and the row view with a single palette."""
     from PySide6.QtGui import QPalette
     if QGuiApplication.platformName()=='cocoa':
@@ -514,12 +524,16 @@ def prepare_combo_popup(popup, view, colors, *, margin):
         # Cocoa's popup tracking. Composite into the existing popup instead.
         popup.setProperty('flickdockInlineDropdown',True)
     rounded_popup(popup)
-    popup.setObjectName('flickdockComboPopup')
     fill=colors['popup_surface']
+    signature=(view,fill,colors['input_border'],margin,highlight_insets)
+    if getattr(popup,'_combo_presentation_style',None)==signature:return
+    popup._combo_presentation_style=signature
+    popup.setObjectName('flickdockComboPopup')
     popup.setProperty('dropdownTheme','light' if qss_color(fill).lightness()>128 else 'dark')
     view.setProperty('scrollBackdropColor',fill)
     from dropdown_motion import install_item_highlight
-    install_item_highlight(view,(5,2,-5,-2) if margin>1 else (0,1,0,-1))
+    if highlight_insets is None:highlight_insets=(5,2,-5,-2) if margin>1 else (0,1,0,-1)
+    install_item_highlight(view,highlight_insets)
     for part in (popup,view,view.viewport()):
         palette=part.palette()
         palette.setColor(QPalette.Window,qss_color(fill))
@@ -609,7 +623,7 @@ class RoundedProgressBar(QProgressBar):
     def __init__(self,parent=None):
         super().__init__(parent)
         from display_frames import FramePulse
-        self._frames=FramePulse(self);self._frames.timeout.connect(self.update)
+        self._frames=FramePulse(self,follow_refresh_rate=True);self._frames.timeout.connect(self.update)
         self.setTextVisible(False)
 
     def surface_colors(self):
@@ -922,6 +936,9 @@ def colors(theme='dark', platform=None):
 
 # Paths copied verbatim from the source document's toolbar and category SVGs.
 _SVG_BODY = {
+    'pipette': '<path d="m3 21 3.5-.9L18.6 8l-2.6-2.6L3.9 17.5 3 21Zm11.5-16.5 5 5M18 2.5l3.5 3.5-2 2-3.5-3.5Z"/>',
+    'pipette-filled': '<path fill="currentColor" stroke="none" d="m13 8.35 2.65 2.65-9.1 9.1L3 21l.9-3.55 9.1-9.1Z M14.25 6.9l3.86-3.86a1.5 1.5 0 0 1 2.12 0l1.13 1.13a1.5 1.5 0 0 1 0 2.12l-3.86 3.86-3.25-3.25Z"/>',
+    'return': '<path d="M20 5v7a4 4 0 0 1-4 4H4m5-5-5 5 5 5"/>',
     'translate': '<path d="M2 5h12M8 2v3M5 5c1 6 4 9 8 11M12 5c-1 6-4 9-8 11M14 21l4-10 4 10M16 17h4"/>',
     'shield': '<path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6l8-3Z"/>',
     'tag': '<path d="M3 3h8l10 10-8 8L3 11V3Z"/><circle cx="7" cy="7" r="1"/>',

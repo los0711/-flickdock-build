@@ -2,6 +2,7 @@
 import os
 os.environ['QT_QPA_PLATFORM']='offscreen'
 
+import sys
 import unittest
 import time
 from math import ceil
@@ -11,7 +12,7 @@ from PySide6.QtGui import QImage,QPainter,QPainterPath
 from PySide6.QtWidgets import QApplication,QWidget
 from PySide6.QtTest import QTest
 from shiboken6 import isValid
-from display_frames import FramePulse,DisplayAnimation,FrameRateGate,_set_on_battery
+from display_frames import FramePulse,DisplayAnimation
 from flickdock_motion import Spring
 from surface_morph import SurfaceMorph
 
@@ -104,6 +105,33 @@ class DisplayFramesTests(unittest.TestCase):
     def tearDown(self):
         self.window.close();self.window.deleteLater();flush()
 
+    def test_cocoa_first_paint_hands_off_without_dispatching_a_second_frame(self):
+        from display_frames import WindowFrames
+        pulse=FramePulse(self.window,follow_refresh_rate=True)
+        pulse.start();flush()
+        clock=pulse.clock
+        self.assertIsInstance(clock,WindowFrames)
+        dispatched=Mock()
+        pulse.timeout.connect(dispatched)
+        native=Mock()
+        clock._display_paced=True
+        clock.refresh_hz=120.
+        clock._cocoa_link=native
+        clock._last_dispatch=100.
+        clock._arm_stall_timer()
+        clock._arm_cadence_timer(.05)
+        clock.eventFilter(clock.handle,QEvent(QEvent.UpdateRequest))
+        self.assertTrue(clock._stall_timer,'A QWidget paint must not end the Cocoa startup watch')
+        with patch('display_frames.time.perf_counter',return_value=100.002):
+            clock._cocoa_tick(native)
+        dispatched.assert_not_called()
+        self.assertFalse(clock._cadence_active())
+        self.assertFalse(clock._stall_timer)
+        with patch('display_frames.time.perf_counter',return_value=100.010):
+            clock._cocoa_tick(native)
+        dispatched.assert_called_once()
+        pulse.stop()
+
     def test_window_coalesces_clients_without_animation_polling_timers(self):
         first,second=FramePulse(self.window),FramePulse(self.window)
         first.start();second.start();flush();clock=first.clock
@@ -129,8 +157,7 @@ class DisplayFramesTests(unittest.TestCase):
         clock._cancel_stall_timer();clock.pending=False;clock.queued=False
         now=[100.]
         try:
-            with patch('display_frames._on_battery',False), \
-                 patch('display_frames.time.perf_counter',side_effect=lambda:now[0]), \
+            with patch('display_frames.time.perf_counter',side_effect=lambda:now[0]), \
                  patch.object(clock.handle,'isExposed',return_value=True):
                 for hz in (60,75,120,144,240):
                     clock.refresh_hz=hz;clock._next_frame_at=now[0]
@@ -149,17 +176,34 @@ class DisplayFramesTests(unittest.TestCase):
         pulse=FramePulse(self.window);pulse.start();flush();clock=pulse.clock
         clock._display_paced=True;clock._reduced_motion=False;clock.refresh_hz=60
         clock._cancel_cadence_timer();clock._next_frame_at=100.
-        with patch('display_frames._on_battery',False), \
-             patch('display_frames.time.perf_counter',return_value=100.002), \
+        with patch('display_frames.time.perf_counter',return_value=100.002), \
              patch.object(clock.handle,'isExposed',return_value=True):
             clock._cadence_fired()
             self.assertAlmostEqual(clock._next_frame_at,100.+1/60)
         pulse.timeout.connect(pulse.stop)
-        with patch('display_frames._on_battery',False), \
-             patch('display_frames.time.perf_counter',return_value=100.038), \
+        with patch('display_frames.time.perf_counter',return_value=100.038), \
              patch.object(clock.handle,'isExposed',return_value=True):
             clock._cadence_fired()
         self.assertFalse(clock._cadence.isActive())
+
+    def test_windows_defers_a_scroll_only_repaint_but_flushes_a_shared_frame(self):
+        scroll=FramePulse(self.window,defer_paint=True)
+        other=FramePulse(self.window)
+        scroll.start();flush()
+        clock=scroll.clock
+        clock._display_paced=True;clock._flush_paced_paint=True;clock.refresh_hz=180
+        try:
+            with patch('display_frames.sys.platform','win32'), \
+                 patch('display_frames.time.perf_counter',return_value=100.), \
+                 patch.object(clock.handle,'isExposed',return_value=True), \
+                 patch.object(clock,'_flush_dirty') as repaint:
+                clock._next_frame_at=100.;clock._cadence_fired()
+                repaint.assert_not_called()
+                other.start()
+                clock._next_frame_at=100.;clock._cadence_fired()
+                repaint.assert_called_once_with()
+        finally:
+            other.stop();scroll.stop()
 
     def test_hidden_window_has_no_frame_loop_and_show_resumes_it(self):
         delivered=[];pulse=FramePulse(self.window);pulse.timeout.connect(lambda:delivered.append(True))
@@ -187,12 +231,11 @@ class DisplayFramesTests(unittest.TestCase):
         clock._display_paced=True;clock._reduced_motion=False;clock.refresh_hz=75
         trace=Mock()
         try:
-            with patch('display_frames._on_battery',False), \
-                 patch.object(clock,'trace',trace), \
+            with patch.object(clock,'trace',trace), \
                  patch.object(clock.handle,'isExposed',return_value=True), \
                  patch('display_frames.time.perf_counter',return_value=100.):
                 clock._next_frame_at=100.;clock._cadence_fired()
-                trace.update_request.assert_called_once_with('other',capped=False)
+                trace.update_request.assert_called_once_with('other')
                 trace.dispatched.assert_called_once_with()
         finally:pulse.stop()
 
@@ -212,48 +255,38 @@ class DisplayFramesTests(unittest.TestCase):
                 clock.eventFilter(handle,QEvent(QEvent.Expose));schedule.assert_called_once()
         finally:pulse.stop()
 
-    def test_capped_pulses_follow_native_frames_without_extending_time(self):
-        for hz in (60,75,90,120,144,165,240):
-            gate=FrameRateGate()
-            samples=[frame for frame in range(hz) if gate.allows(frame/hz,True)]
-            self.assertLessEqual(abs(len(samples)-60),1,(hz,len(samples)))
-            self.assertTrue(all(a<b for a,b in zip(samples,samples[1:])))
-        gate=FrameRateGate();self.assertTrue(gate.allows(1.,True))
-        self.assertFalse(gate.allows(1.005,True));gate.reset()
-        self.assertTrue(gate.allows(1.005,True))
+    @unittest.skipUnless(sys.platform=='win32','Windows waitable timer')
+    def test_native_timer_rearms_after_each_gui_event(self):
+        from display_frames import _windows_frame_timer_type
+        from PySide6.QtCore import QEventLoop
+        loop=QEventLoop(self.window);samples=[]
+        def tick():
+            samples.append(time.perf_counter())
+            if len(samples)==52:loop.quit()
+            else:timer.start(1/240)
+        timer=_windows_frame_timer_type()(self.window,tick)
+        stop=QTimer(loop);stop.setSingleShot(True);stop.timeout.connect(loop.quit)
+        self.assertTrue(timer.start(1/240));stop.start(1200)
+        loop.exec();timer.stop();timer.deleteLater()
+        self.assertEqual(len(samples),52)
 
-    def test_battery_changes_apply_to_the_next_native_frame(self):
-        delivered=[];pulse=FramePulse(self.window);pulse.timeout.connect(lambda:delivered.append(True))
-        with patch('native_ui_common.reduced_motion',return_value=False):pulse.start();flush()
-        clock=pulse.clock;now=[100.]
+    def test_all_pulses_share_the_current_display_period(self):
+        background=FramePulse(self.window)
+        scroll=FramePulse(self.window,follow_refresh_rate=True)
+        background.start()
+        clock=background.clock
         try:
-            delivered.clear()
-            with patch('display_frames.time.perf_counter',side_effect=lambda:now[0]):
-                clock.eventFilter(clock.handle,QEvent(QEvent.UpdateRequest))
-                now[0]+=.005;clock.eventFilter(clock.handle,QEvent(QEvent.UpdateRequest))
-                now[0]+=.012;clock.eventFilter(clock.handle,QEvent(QEvent.UpdateRequest))
-                self.assertEqual(len(delivered),3)
-                _set_on_battery(True);now[0]+=.001
-                clock.eventFilter(clock.handle,QEvent(QEvent.UpdateRequest))
-                now[0]+=.005;clock.eventFilter(clock.handle,QEvent(QEvent.UpdateRequest))
-                self.assertEqual(len(delivered),4)
-                _set_on_battery(False);now[0]+=.001
-                clock.eventFilter(clock.handle,QEvent(QEvent.UpdateRequest))
-                self.assertEqual(len(delivered),5)
-            clock._screen_changed(None);self.assertIsNone(clock.refresh_hz)
-            clock._screen_changed(APP.primaryScreen());self.assertIsNotNone(clock.refresh_hz)
+            clock._display_paced=True
+            clock.refresh_hz=144.
+            self.assertAlmostEqual(clock.display_period(),1/144)
+            scroll.start()
+            self.assertIs(scroll.clock,clock)
+            clock.refresh_hz=480.
+            scroll.stop()
+            self.assertAlmostEqual(clock.display_period(),1/480)
         finally:
-            _set_on_battery(False);pulse.stop()
-
-    def test_windows_power_notification_changes_battery_policy(self):
-        import ctypes
-        from ctypes import wintypes
-        from PySide6.QtCore import QByteArray
-        from display_frames import _PowerEvents
-        message=wintypes.MSG();message.message=0x0218;message.wParam=0x000A
-        with patch('display_frames._query_on_battery',return_value=True),patch('display_frames._set_on_battery') as update:
-            self.assertEqual(_PowerEvents().nativeEventFilter(QByteArray(b'windows_generic_MSG'),ctypes.addressof(message)),(False,0))
-            update.assert_called_once_with(True)
+            scroll.stop()
+            background.stop()
 
     def test_reparented_surface_leaves_the_previous_native_clock(self):
         child=QWidget(self.window);pulse=FramePulse(child);pulse.start();flush();old=pulse.clock

@@ -26,6 +26,10 @@ def contrasting_ink(background):
     luminance=_luminance(QColor(background))
     return '#FFFFFF' if 1.05/(luminance+.05)>=(luminance+.05)/.05 else '#000000'
 
+def readable_ink(preferred,background,fallback):
+    dark,light=sorted((_luminance(QColor(preferred)),_luminance(QColor(background))))
+    return preferred if (light+.05)/(dark+.05)>=4.5 else fallback
+
 
 def action_tokens(theme):
     return dict(_action_tokens(_current,theme))

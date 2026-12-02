@@ -11,10 +11,12 @@ class TranslationApi(QObject):
     completed = Signal(int, str, str)
     units_ready = Signal(int, object, str)
     aligned = Signal(int, object, str)
+    document_aligned = Signal(int, object, str)
 
-    def __init__(self, cloud_api, parent=None):
+    def __init__(self, cloud_api, parent=None, *, interactive=False):
         super().__init__(parent)
         self.api = cloud_api
+        self.interactive = interactive
         self.request = None
         self.epoch = 0
 
@@ -92,6 +94,17 @@ class TranslationApi(QObject):
         self._advanced(generation,dict(operation='align',source_text=source,target_text=target,
             selection=selection,side=side,selection_start=selection_start),self.aligned)
 
+    def align_document(self, generation, source_text, target_text, source_lang, target_lang):
+        self.cancel();epoch=self.epoch;self.request='starting'
+        def done(value,error):
+            if epoch!=self.epoch:return
+            self.request=None
+            self.document_aligned.emit(generation,value,'' if error is None else '对齐服务暂不可用')
+        request=self.api.request('POST','/v1/align',done,
+            data=dict(source_text=source_text,target_text=target_text,source_lang=source_lang,target_lang=target_lang),
+            authenticated=False,timeout_ms=9000)
+        if self.request is not None:self.request=request
+
     def _advanced(self,generation,values,signal):
         self.cancel();epoch=self.epoch;self.request='starting'
         def done(value,error):
@@ -108,7 +121,8 @@ class TranslationApi(QObject):
                     signal.emit(generation,None,'局部译文不完整，已保留现有内容。');return
             signal.emit(generation,value,'')
         request=self.api.request('POST','/v1/translation',done,data={**values,'request_id':str(uuid4())},
-            authenticated=False,timeout_ms=REQUEST_TIMEOUT_MS)
+            authenticated=False,timeout_ms=REQUEST_TIMEOUT_MS,
+            **({'priority':'high'} if self.interactive and values['operation']=='translate_units' else {}))
         if self.request is not None:self.request=request
 
     def cancel(self):

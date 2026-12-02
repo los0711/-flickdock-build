@@ -256,21 +256,33 @@ def _upload_origin(path, asset):
 
 def _next_html(previous):
     html = (ROOT/'website'/'public'/'index.html').read_text(encoding='utf-8')
+    active=release_indices()
     for index,label,filename in (
             ('latest.json','Windows x64','FlickDock-Setup-{version}.exe'),
             ('macos-arm64.json','Mac Apple 芯片','FlickDock-{version}-macOS-arm64.pkg')):
         old_version=previous[index]['version']
-        new_version=APP_VERSION if index in release_indices() else old_version
-        for template in ('v{version}/'+filename,label+' · {version}'):
-            old=template.format(version=old_version)
+        # The signed feed identifies the exact same-version revision (including
+        # its suffix). The Mac website links to its sibling Installer package.
+        old_filename=previous[index]['installer']['filename']
+        if index=='macos-arm64.json':
+            old_filename=Path(old_filename).with_suffix('.pkg').name
+        old_path=f'v{old_version}/{old_filename}'
+        new_path=f'v{APP_VERSION}/'+filename.format(version=APP_VERSION)
+        for old,new in ((old_path,new_path),(f'{label} · {old_version}',f'{label} · {APP_VERSION}')):
             if html.count(old) != 1:
                 raise ValueError('The existing website release link does not match the published version.')
-            html=html.replace(old,template.format(version=new_version))
+            if index in active:html=html.replace(old,new)
+    # Both installers now have a newer version than the same-version hotfix.
+    if all(version_tuple(APP_VERSION if name in active else previous[name]['version'])>(1,8,40)
+           for name in ('latest.json','macos-arm64.json')):
+        html=html.replace('已安装 1.8.40 的用户可下载上方新版安装包直接覆盖。1.8.39 及更早版本可在「设置 → 更新」中检查更新。',
+                          '已安装 FlickDock？打开「设置 → 更新」，点击「检查更新」，下载完成后按提示重启安装。')
     return html
 
 
 def stage():
     previous,raw = preflight(publish=True)
+    next_html=_next_html(previous)
     setup,win_report,mac_files,build,cloud = _verified_builds()
     packages = [setup,*mac_files] if setup else mac_files
     notes = os.environ['FLICKDOCK_RELEASE_NOTES'].strip()
@@ -288,7 +300,7 @@ def stage():
     catalog = ROOT/'website'/'download-catalog.json'
     write_catalog(catalog,register(read_catalog(catalog),[dict(assets=assets)],
                                    extend_windows=release_indices()==WINDOWS_INDICES))
-    (folder/'next-index.html').write_text(_next_html(previous),encoding='utf-8')
+    (folder/'next-index.html').write_text(next_html,encoding='utf-8')
     state = dict(version=APP_VERSION,source_sha=context(),notes=notes,assets=assets,indices=list(release_indices()))
     (folder/'state.json').write_text(json.dumps(state,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
     print('Verified builds and archived assets; update indices remain unchanged.',flush=True)

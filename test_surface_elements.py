@@ -124,7 +124,8 @@ class SharedElementTests(unittest.TestCase):
             if empty:self.shelf.remove_all('permanent');workspace.flush()
             snapshot=self.expand();elements=snapshot.elements
             mini={key[-1] for key in elements.source if key[:2]==('chrome','mini')}
-            self.assertEqual(mini,{'brand','transfer','capacity','clipboard','count','content','hint'})
+            self.assertTrue(self.shelf.zones['permanent'].hint.isHidden())
+            self.assertEqual(mini,{'brand','transfer','capacity','clipboard','count','content'})
             self.assertTrue(self.shelf.lan_button.isHidden())
             def layers(t):
                 self.shelf.geometry_morph._frame(t)

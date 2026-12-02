@@ -1286,9 +1286,9 @@ class AccountPanel(RoundedSurfaceFrame):
         '''
         for button in [*self.device_buttons.values(),*self.device_rename_buttons.values()]:button.dark=self._dark;button.update()
         from native_ui_common import readable_qss
-        style=readable_qss(style)
+        style=readable_qss(style,compact=True)
         if sys.platform=='win32':
-            style+='\nQFrame#accountPanel QLabel#accountState {font-size:12px;}'
+            style+='\nQFrame#accountPanel QLabel#accountState {font-size:11px;}'
         self.setStyleSheet(style)
         for form in self._rename_forms.values():form.setStyleSheet(style)
         for row in self._device_rows:

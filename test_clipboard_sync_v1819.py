@@ -431,6 +431,170 @@ class ClipboardTests(unittest.TestCase):
         self.assertIs(self.clips[0].mimeData(),mime)
         self.assertEqual(Path(mime.urls()[0].toLocalFile()).read_text(), 'original bytes')
 
+    def test_temporary_history_paste_and_restoration_are_never_observed_or_uploaded(self):
+        client=self.clients[0]
+        client._is_native=True
+        sequence=[601]
+        client._sequence=lambda:sequence[0]
+        active=[True]
+        observed=[]
+        client.copy_observed.connect(observed.append)
+        image=QImage(18,12,QImage.Format_ARGB32)
+        image.fill(QColor('#82a74e'))
+        temporary=QMimeData()
+        temporary.setImageData(image)
+        with patch('clipboard_sync.image_paste_active',side_effect=lambda:active[0]), \
+             patch('clipboard_sync.image_paste_change',side_effect=lambda seq:seq in (601,603)):
+            self.clips[0].setMimeData(temporary)
+            client._changed()
+            self.assertIsNone(client._snapshot())
+            client._observed_copy(('image',{'image':image}),601)
+            self.assertEqual(observed,[])
+            self.assertFalse(any(method=='POST' and path=='/v1/clipboard' for method,path,*_ in self.hub.calls))
+            sequence[0]=603
+            active[0]=False
+            self.clips[0].text('clipboard content retained after paste')
+            client._changed()
+            self.assertEqual(observed,[])
+            self.assertFalse(any(method=='POST' and path=='/v1/clipboard' for method,path,*_ in self.hub.calls))
+            sequence[0]=604
+            client._observed_copy(('text',{'text':'new explicit user copy'}),604)
+            self.assertEqual(observed[0][1]['text'],'new explicit user copy')
+
+    def test_history_payload_replay_without_private_roots_is_never_observed_or_uploaded(self):
+        """A card's payload re-announced by the platform must not sync.
+
+        The pasteboard can advance without a sequence this process marked
+        (native republishing, delayed restore), and a relocated profile can
+        leave the private history roots unconfigured. The pasted payload has to
+        stay local in both cases.
+        """
+        import clipboard_history_native as native
+        client=self.clients[0]
+        client._is_native=True
+        observed=[]
+        client.copy_observed.connect(observed.append)
+        source=self.base/'fence-card.txt';source.write_text('history card bytes',encoding='utf8')
+        value=('files',[str(source)])
+        native._remember_mac_history_payload(value)
+        sequence=[9101]
+        client._sequence=lambda:sequence[0]
+        try:
+            with patch.object(client,'_history_file_roots',()):
+                sequence[0]=9102
+                mime=QMimeData();mime.setUrls([QUrl.fromLocalFile(str(source))])
+                self.clips[0].setMimeData(mime)
+                client._changed()
+                client._observed_copy(value,9102)
+                until(lambda:not client._jobs)
+                QTest.qWait(80)
+                self.assertEqual(observed,[])
+                self.assertFalse(any(method in ('POST','PUT') for method,_ in self.hub.calls))
+                self.assertIsNone(client._pending)
+        finally:
+            native._MAC_HISTORY_ECHOES.clear();native._HISTORY_PASTE_STAMPS.clear()
+
+    def test_history_paste_fence_defers_observation_until_the_restore_settles(self):
+        import clipboard_history_native as native
+        client=self.clients[0]
+        client._is_native=True
+        observed=[]
+        client.copy_observed.connect(observed.append)
+        source=self.base/'fence-settle.txt';source.write_text('settle payload',encoding='utf8')
+        value=('files',[str(source)])
+        try:
+            with native.history_paste_scope(value):
+                self.assertTrue(native.history_paste_active())
+                self.assertIsNone(client._snapshot())
+                self.assertEqual(client._native_format_issue,'HISTORY_PASTE_IN_PROGRESS')
+                self.assertTrue(native.history_paste_echo(value))
+            # The fence outlives the paste itself for late native notifications.
+            self.assertTrue(native.history_paste_active())
+            sequence=[9301]
+            client._sequence=lambda:sequence[0]
+            mime=QMimeData();mime.setUrls([QUrl.fromLocalFile(str(source))])
+            self.clips[0].setMimeData(mime)
+            client._changed()
+            client._observed_copy(value,9301)
+            self.assertEqual(observed,[])
+            self.assertFalse(any(method in ('POST','PUT') for method,_ in self.hub.calls))
+        finally:
+            native._HISTORY_PASTE_SETTLE_UNTIL=0.
+            native._MAC_HISTORY_ECHOES.clear();native._HISTORY_PASTE_STAMPS.clear()
+
+    def test_copy_unrelated_to_a_history_paste_still_reaches_the_other_device(self):
+        import clipboard_history_native as native
+        client=self.clients[0]
+        client._is_native=True
+        sequence=[9201]
+        client._sequence=lambda:sequence[0]
+        card=self.base/'fence-card-source.txt';card.write_text('card payload',encoding='utf8')
+        with native.history_paste_scope(('files',[str(card)])):pass
+        native._HISTORY_PASTE_SETTLE_UNTIL=0.
+        ordinary=self.base/'fence-ordinary.txt';ordinary.write_text('ordinary copy',encoding='utf8')
+        self.assertFalse(native.history_paste_echo(('files',[str(ordinary)])))
+        mime=QMimeData();mime.setUrls([QUrl.fromLocalFile(str(ordinary))])
+        self.clips[0].setMimeData(mime)
+        until(lambda:self.clients[1].view['phase']=='synced' and self.clients[1].view['value'][0]=='files')
+        self.assertEqual(Path(self.clients[1].view['value'][1][0]).read_bytes(),b'ordinary copy')
+        native._MAC_HISTORY_ECHOES.clear();native._HISTORY_PASTE_STAMPS.clear()
+
+    def test_reencoded_history_image_cannot_sync_as_a_new_png_file(self):
+        from collections import deque
+        import clipboard_history_native as native
+        from clipboard_history_store import encode_png
+
+        sender,receiver=self.clients[:2]
+        sender._is_native=True
+        sequence=[741]
+        sender._sequence=lambda:sequence[0]
+        observed=[];sender.copy_observed.connect(observed.append)
+        image=QImage(24,16,QImage.Format_ARGB32);image.fill(QColor('#3a84c1'))
+        payload=encode_png(image)
+        with patch.object(native,'_MAC_HISTORY_ECHOES',deque(maxlen=32)),patch.object(native,'_HISTORY_PASTE_STAMPS',deque(maxlen=64)):
+            native._remember_mac_history_payload(('image',dict(raw=payload)))
+            for index in range(3):
+                alias=self.base/f'bridge-saved-{index}_d.png'
+                image.setText('bridge-export',str(index))
+                self.assertTrue(image.save(str(alias),'PNG'))
+                self.assertNotEqual(alias.read_bytes(),payload)
+                sequence[0]+=1
+                mime=QMimeData();mime.setUrls([QUrl.fromLocalFile(str(alias))]);self.clips[0].setMimeData(mime)
+                until(lambda:sender._last_sequence==sequence[0])
+            self.assertEqual(observed,[])
+            self.assertIsNone(receiver.view['value'])
+            self.assertFalse(any(path=='/v1/clipboard' and method=='POST' for method,path in self.hub.calls))
+
+    def test_copying_the_same_history_text_with_a_new_shortcut_still_syncs(self):
+        from collections import deque
+        import clipboard_history_native as native
+
+        sender,receiver=self.clients[:2]
+        sender._is_native=True
+        sequence=[831];sender._sequence=lambda:sequence[0]
+        value='same history text independently copied by the user'
+        with (patch.object(native,'_MAC_HISTORY_ECHOES',deque(maxlen=32)),
+              patch.object(native,'_HISTORY_PASTE_STAMPS',deque(maxlen=64)),
+              patch.object(native,'_HISTORY_COPY_SHORTCUT',None),patch.object(native,'_HISTORY_COPY_SEQUENCE',None)):
+            native._remember_mac_history_payload(('text',{'text':value}))
+            self.clips[0].text(value)
+            until(lambda:sender._last_sequence==831)
+            self.assertIsNone(receiver.view['value'])
+            native.note_history_copy_shortcut(sequence[0])
+            sequence[0]+=1;self.clips[0].text(value)
+            until(lambda:receiver.view['phase']=='synced' and receiver.view['value'][1]['text']==value)
+
+    def test_wetype_native_rejection_does_not_cancel_a_valid_following_copy(self):
+        sender,receiver=self.clients[:2]
+        sender._is_native=True
+        sequence=[901];sender._sequence=lambda:sequence[0]
+        sender._native_read_failed('WETYPE_CLIPBOARD_RELAY')
+        self.assertEqual(sender._last_sequence,sequence[0])
+        self.assertIsNone(receiver.view['value'])
+        sequence[0]+=1;self.clips[0].text('ordinary independent Windows copy')
+        until(lambda:receiver.view['phase']=='synced')
+        self.assertEqual(receiver.view['value'][1]['text'],'ordinary independent Windows copy')
+
     def test_delayed_received_image_notifications_do_not_echo(self):
         image=QImage(33,22,QImage.Format_ARGB32);image.fill(QColor('red'))
         mime=QMimeData();mime.setImageData(image);self.clips[0].setMimeData(mime)
@@ -476,6 +640,138 @@ class ClipboardTests(unittest.TestCase):
         item=package(('text',dict(text=text,html='')),folder)
         self.assertIsNotNone(item);self.assertEqual(unpack('text',item['path'],folder)[1]['text'],text)
 
+    def test_received_cloud_files_survive_history_restart_and_cache_expiry(self):
+        from clipboard_history_runtime import ClipboardHistory
+        from clipboard_history_store import ClipboardHistoryStore
+
+        receiver=self.clients[0]
+        base=self.base/'0'
+        history=ClipboardHistory(SimpleNamespace(app=APP,clipboard_sync=receiver),base)
+        history.set_enabled(True)
+        try:
+            source=self.base/'文件 with spaces.txt';source.write_bytes(b'cloud fixture')
+            observed=[];receiver.copy_observed.connect(observed.append)
+            mime=QMimeData()
+            mime.setUrls([QUrl.fromLocalFile(str(source))])
+            self.clips[1].setMimeData(mime)
+            until(lambda:history.total==1)
+            row=history.entries[0]
+            cached=Path(self.clips[0].mimeData().urls()[0].toLocalFile())
+            self.assertEqual(row['kind'],'file')
+            self.assertEqual(observed,[])
+            history.close()
+
+            receiver.set_enabled(False);self.clips[0].clear()
+            with patch('clipboard_sync.time.time',return_value=time.time()+90000):
+                receiver._cleanup()
+            until(lambda:not receiver._jobs)
+            self.assertFalse(cached.exists())
+            reopened=ClipboardHistoryStore(base)
+            kind,retained=reopened.execute('payload',row['id'])
+            self.assertEqual(kind,'file')
+            self.assertEqual(Path(retained[0]).read_bytes(),b'cloud fixture')
+            reopened.execute('remove',row['id'])
+            self.assertFalse(any(Path(path).exists() for path in retained))
+            self.assertTrue(source.is_file())
+        finally:
+            history.close()
+
+    def test_copies_from_each_device_enter_the_other_devices_history_without_being_republished(self):
+        from clipboard_history_runtime import ClipboardHistory
+        from clipboard_history_store import ClipboardHistoryStore
+
+        histories=[ClipboardHistory(SimpleNamespace(app=APP,clipboard_sync=client),self.base/str(index))
+                   for index,client in enumerate(self.clients)]
+        observed=[[],[],[]]
+        for index,(client,history) in enumerate(zip(self.clients,histories)):
+            client.copy_observed.connect(observed[index].append)
+            history.set_enabled(True)
+
+        try:
+            with patch('clipboard_history_runtime.private_clipboard',return_value=False):
+                text=QMimeData();text.setText('Shared note');text.setHtml('<p><b>Shared note</b></p>')
+                self.clips[0].setMimeData(text)
+                until(lambda:all(history.total==1 for history in histories))
+                self.assertEqual([len(events) for events in observed],[1,0,0])
+
+                address='https://example.test/clipboard'
+                self.clips[1].text(address)
+                until(lambda:all(history.total==2 for history in histories))
+                self.assertEqual([len(events) for events in observed],[1,1,0])
+
+                image=QImage(23,17,QImage.Format_ARGB32);image.fill(QColor('#3a84c1'))
+                mime=QMimeData();mime.setImageData(image);self.clips[2].setMimeData(mime)
+                until(lambda:all(history.total==3 for history in histories))
+                self.assertEqual([len(events) for events in observed],[1,1,1])
+
+            for client in self.clients:client.request_refresh()
+            QTest.qWait(150)
+            self.assertEqual(self.hub.version,3)
+            for index,history in enumerate(histories):
+                self.assertEqual(history.total,3)
+                rows={row['kind']:row['id'] for row in history.entries}
+                self.assertEqual(set(rows),{'text','link','image'})
+                history.close()
+                store=ClipboardHistoryStore(self.base/str(index))
+                self.assertEqual(store.execute('payload',rows['text']),
+                                 ('text',dict(text='Shared note',html='<p><b>Shared note</b></p>')))
+                self.assertEqual(store.execute('payload',rows['link'])[1]['text'],address)
+                restored=QImage.fromData(store.execute('payload',rows['image'])[1])
+                self.assertEqual(restored.size(),image.size())
+                self.assertEqual(restored.pixelColor(10,10),image.pixelColor(10,10))
+        finally:
+            for history in histories:history.close()
+
+    def test_remote_clipboard_is_not_saved_while_history_is_disabled(self):
+        from clipboard_history_runtime import ClipboardHistory
+
+        receiver=self.clients[0]
+        history=ClipboardHistory(SimpleNamespace(app=APP,clipboard_sync=receiver),self.base/'0')
+        try:
+            self.clips[1].text('Copy while history is disabled')
+            until(lambda:self.clips[0].mimeData().text()=='Copy while history is disabled')
+            self.assertFalse(history.jobs)
+            self.assertFalse(history.store.path.exists())
+
+            history.set_enabled(True)
+            self.clips[1].text('Copy after history is enabled')
+            until(lambda:history.total==1)
+            self.assertEqual(history.entries[0]['title'],'Copy after history is enabled')
+        finally:
+            history.close()
+
+    def test_mac_history_reissued_file_references_never_reach_another_client(self):
+        from clipboard_history_native import _remember_mac_history_payload
+
+        sender,receiver=self.clients[:2]
+        private=self.base/'0'/'clipboard-history-files'
+        private.mkdir()
+        sender._history_file_roots=(Path(str(private.absolute()).casefold()),)
+        retained=private/'retained.txt';retained.write_text('clipboard history fixture',encoding='utf8')
+        alias=self.base/'bare-reference.txt';os.link(retained,alias)
+        _remember_mac_history_payload(('files',[str(retained)]))
+
+        def copy_file(path):
+            mime=QMimeData();mime.setUrls([QUrl.fromLocalFile(str(path))]);self.clips[0].setMimeData(mime)
+
+        ordinary=self.base/'ordinary.txt';ordinary.write_text('normal copy fixture',encoding='utf8')
+        copy_file(ordinary)
+        until(lambda:receiver.view['phase']=='synced' and receiver.view['value'][0]=='files')
+        head=self.hub.head['id']
+        self.hub.calls.clear()
+        for i in range(3):
+            copy_file(alias)
+            QTest.qWait(320)
+            self.assertEqual(self.hub.head['id'],head)
+        self.assertFalse(any(method in ('POST','PUT') and (path=='/v1/clipboard' or path.endswith('/content'))
+                             for method,path in self.hub.calls))
+        self.assertEqual(Path(receiver.view['value'][1][0]).read_text(encoding='utf8'),'normal copy fixture')
+
+        ordinary.write_text('normal copy still syncs',encoding='utf8')
+        copy_file(ordinary)
+        until(lambda:receiver.view['phase']=='synced' and receiver.view['id']!=head)
+        self.assertEqual(Path(receiver.view['value'][1][0]).read_text(encoding='utf8'),'normal copy still syncs')
+
     def test_receive_cache_failure_releases_fetch_and_retries_without_changing_native_copy(self):
         client=self.clients[0]
         with patch.object(client,'_directory',side_effect=OSError('temporary cache permission')):
@@ -494,6 +790,38 @@ class ClipboardTests(unittest.TestCase):
         self.assertLess(client._copy_timestamp(captured),30000)
         new=dict(mono=mono,at=None,floor=client._observed_clock)
         self.assertEqual(client._copy_timestamp(new),30001)
+
+    def test_tiff_clipboard_identity_and_preview_keep_the_decoder_buffer_alive(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from PySide6.QtCore import QBuffer,QIODevice
+        from PySide6.QtGui import QImageWriter
+        from clipboard_identity import signature
+        from clipboard_preview import read_clip_image
+        if b'tiff' not in map(bytes,QImageWriter.supportedImageFormats()):
+            self.skipTest('Qt TIFF writer unavailable')
+        for color in ('#31a863','#a185ce'):
+            image=QImage(47,29,QImage.Format_ARGB32);image.fill(QColor(color))
+            buffer=QBuffer();buffer.open(QIODevice.WriteOnly)
+            self.assertTrue(image.save(buffer,'TIFF'))
+            value=('image',dict(raw=bytes(buffer.data()),mime='image/tiff'))
+            with ThreadPoolExecutor(max_workers=1) as workers:
+                observed=workers.submit(signature,value).result(timeout=3)
+                thumbnail=workers.submit(read_clip_image,value,20,Event()).result(timeout=3)
+            self.assertEqual(observed,signature(('image',dict(image=image))))
+            self.assertEqual(thumbnail.pixelColor(2,2),image.pixelColor(2,2))
+
+    def test_received_encoded_image_verifies_native_bytes_without_reading_a_bitmap(self):
+        from clipboard_history_store import encode_png
+        from clipboard_identity import signature
+        receiver=self.clients[1]
+        image=QImage(7,5,QImage.Format_ARGB32);image.fill(QColor('#89a3db'))
+        raw=encode_png(image);value=('image',dict(image=image,raw=raw,mime='image/png'))
+        with patch.object(receiver,'_snapshot',side_effect=[None,AssertionError('read after write')]) as read:
+            self.assertTrue(receiver._apply(value,None,identity=str(uuid4())))
+        read.assert_called_once_with()
+        self.assertEqual(bytes(self.clips[1].mimeData().data('image/png')),raw)
+        self.assertEqual(receiver._last_local_signature,signature(value))
 
     def test_native_write_retry_reuses_verified_file_without_downloading_again(self):
         receiver=self.clients[1];source=self.base/'write-busy.bin';source.write_bytes(b'original fixture bytes')

@@ -6,10 +6,10 @@ import sys
 import unittest
 
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
-from PySide6.QtCore import QRectF,Qt
+from PySide6.QtCore import QPoint,QRectF,Qt
 from PySide6.QtGui import QColor,QImage,QPainter
 
-from native_ui_common import paint_rounded_surface
+from native_ui_common import paint_rounded_surface,qss_color
 
 
 class RoundedSurfaceTests(unittest.TestCase):
@@ -62,8 +62,34 @@ class RoundedSurfaceTests(unittest.TestCase):
                 self.assertEqual(run.returncode,0,run.stdout+'\n'+run.stderr)
 
 
+def check_composited_edges(image,container,widget,palette,fill_role,border_role):
+    origin=widget.mapTo(container,QPoint())
+    x,y=origin.x(),origin.y()
+    w,h=widget.width(),widget.height()
+    scale=image.devicePixelRatioF()
+    mid_x=round((x+w/2)*scale);mid_y=round((y+h/2)*scale)
+    background=qss_color(palette['card']).getRgb()[:3]
+    fill=qss_color(palette[fill_role]).getRgb()[:3]
+    stroke=qss_color(palette[border_role])
+    # A 1px pen straddles the filled path equally on its two sides. Compute
+    # the expected composited pixel from independent palette values.
+    alpha=stroke.alphaF()
+    outline=tuple(round(ink*alpha+(inside+outside)*.5*(1-alpha))
+                  for ink,inside,outside in zip(stroke.getRgb()[:3],fill,background))
+    edges=((mid_x,round(y*scale),0,1),(mid_x,round((y+h)*scale),0,-1),
+           (round(x*scale),mid_y,1,0),(round((x+w)*scale),mid_y,-1,0))
+    for px,py,dx,dy in edges:
+        samples=[image.pixelColor(px+dx*offset,py+dy*offset) for offset in range(-3,4)]
+        def matches(color,expected):
+            return color.alpha()==255 and all(abs(a-b)<=2 for a,b in zip(color.getRgb()[:3],expected))
+        border=[n for n,color in enumerate(samples) if matches(color,outline)]
+        evidence=(scale,type(widget).__name__,(px,py),[color.name() for color in samples])
+        assert len(border)==1 and 0<border[0]<len(samples)-1,evidence
+        assert all(matches(color,background) for color in samples[:border[0]]),evidence
+        assert all(matches(color,fill) for color in samples[border[0]+1:]),evidence
+
+
 def _composite_probe():
-    from PySide6.QtCore import QPoint
     from PySide6.QtTest import QTest
     import tempfile
     from unittest.mock import patch
@@ -79,24 +105,16 @@ def _composite_probe():
             ui_theme.set_theme(theme);case.settings.update(theme=theme)
             ui_theme.apply_application(fixture.APP,shelf_ui_common.FONT_FAMILY)
             refresh_tree(case.shelf);fixture.flush()
-            image=popup.grab().toImage();scale=image.devicePixelRatioF()
+            image=popup.grab().toImage()
             palette=colors(theme)
-            def check_edges(widget,expected):
-                origin=widget.mapTo(popup,QPoint());x=origin.x();y=origin.y();w=widget.width();h=widget.height()
-                mid_x=round((x+w/2)*scale);mid_y=round((y+h/2)*scale)
-                edges=((mid_x,round(y*scale),0,1),(mid_x,round((y+h)*scale),0,1),
-                       (round(x*scale),mid_y,1,0),(round((x+w)*scale),mid_y,1,0))
-                for px,py,dx,dy in edges:
-                    samples=[image.pixelColor(px+dx*offset,py+dy*offset).red() for offset in range(-3,4)]
-                    assert sum(abs(value-expected)<=2 for value in samples)==1,(theme,scale,widget.objectName(),samples)
             row=next(item for item in popup.rows_body.findChildren(overview_ui.FileRow) if item.path==case.paths[1])
             for widget in (popup.preview.stack,popup.preview.status_card,popup.preview.size_card,popup.preview.path_card):
-                check_edges(widget,41 if theme=='dark' else 229)
-            check_edges(popup.search_edit,52 if theme=='dark' else 229)
-            check_edges(row,QColor(palette['selected_border']).red())
+                check_composited_edges(image,popup,widget,palette,'subcard','border')
+            check_composited_edges(image,popup,popup.search_edit,palette,'input','input_border')
+            check_composited_edges(image,popup,row,palette,'file_card_selected','selected_border')
             popup.view_grid.click();QTest.qWait(220);fixture.flush();image=popup.grab().toImage()
             tile=next(item for item in popup.rows_body.findChildren(content_grid.IconItem) if item.ref==case.paths[1])
-            check_edges(tile,QColor(palette['grid_selected_border']).red())
+            check_composited_edges(image,popup,tile,palette,'grid_selected','grid_selected_border')
             popup.view_list.click();QTest.qWait(220);fixture.flush()
     finally:case.tearDown()
     from app_settings import SettingsDialog,SettingsStore
@@ -108,16 +126,9 @@ def _composite_probe():
                 for theme in ('dark','light'):
                     ui_theme.set_theme(theme);ui_theme.apply_application(fixture.APP,shelf_ui_common.FONT_FAMILY)
                     dialog.apply_theme(theme);dialog.close_button.setFocus();QTest.qWait(60)
-                    image=dialog.grab().toImage();scale=image.devicePixelRatioF()
-                    for widget,expected in ((dialog.shelf_shortcut_edit,58 if theme=='dark' else 229),
-                                            (dialog.overview_shortcut_edit,58 if theme=='dark' else 229)):
-                        origin=widget.mapTo(dialog,QPoint());x=origin.x();y=origin.y();w=widget.width();h=widget.height()
-                        mid_x=round((x+w/2)*scale);mid_y=round((y+h/2)*scale)
-                        edges=((mid_x,round(y*scale),0,1),(mid_x,round((y+h)*scale),0,1),
-                               (round(x*scale),mid_y,1,0),(round((x+w)*scale),mid_y,1,0))
-                        for px,py,dx,dy in edges:
-                            samples=[image.pixelColor(px+dx*offset,py+dy*offset).red() for offset in range(-3,4)]
-                            assert sum(abs(value-expected)<=2 for value in samples)==1,(theme,scale,widget.accessibleName(),samples)
+                    image=dialog.grab().toImage()
+                    for widget in (dialog.shelf_shortcut_edit,dialog.overview_shortcut_edit):
+                        check_composited_edges(image,dialog,widget,colors(theme),'input','input_border')
             finally:
                 dialog.close();dialog._preference_writer.close();dialog.deleteLater();fixture.flush()
 

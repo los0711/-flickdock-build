@@ -14,10 +14,39 @@ def _verify_cocoa_pin(view, settle):
     native = objc.objc_object(c_void_p=ctypes.c_void_p(int(view.winId()))).window()
     number, geometry = native.windowNumber(), view.geometry()
     assert native.level() == AppKit.NSNormalWindowLevel
+    original_behavior = native.collectionBehavior()
+    original_hides = native.hidesOnDeactivate()
+    required_behavior = (AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+                         | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary)
+
     view.pin_button.click()
     settle()
     assert native.level() > AppKit.NSNormalWindowLevel
+    assert native.collectionBehavior() & required_behavior == required_behavior
     assert not native.hidesOnDeactivate()
+
+    def wait_for(predicate, message):
+        deadline = time.monotonic() + 8
+        while not predicate() and time.monotonic() < deadline:
+            settle(.025)
+        assert predicate(), message
+
+    # Exercise the OS foreground switch using an existing runner application.
+    application = AppKit.NSApplication.sharedApplication()
+    finder = AppKit.NSRunningApplication.runningApplicationsWithBundleIdentifier_('com.apple.finder')[0]
+    workspace = AppKit.NSWorkspace.sharedWorkspace()
+    application.activateIgnoringOtherApps_(True)
+    wait_for(application.isActive, 'Translator did not activate')
+    finder.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+    finder_pid = finder.processIdentifier()
+    wait_for(lambda: workspace.frontmostApplication().processIdentifier() == finder_pid and not application.isActive(),
+             'Could not switch to Finder')
+    settle(.25)
+    assert not application.isActive(), 'Pinned translator stole focus'
+    assert native.isVisible() and native.level() >= AppKit.NSModalPanelWindowLevel
+    assert native.collectionBehavior() & required_behavior == required_behavior
+    application.activateIgnoringOtherApps_(True)
+    wait_for(application.isActive, 'Translator did not reactivate')
 
     # Cocoa recalculates its native level from the QWindow flags during
     # native style changes and full-screen transitions.
@@ -26,6 +55,7 @@ def _verify_cocoa_pin(view, settle):
     window.setFlag(Qt.NoDropShadowWindowHint, shadowless)
     settle()
     assert native.level() >= AppKit.NSModalPanelWindowLevel, 'Cocoa lost the pin when Qt reapplied its flags'
+    assert native.collectionBehavior() & required_behavior == required_behavior
     assert view.windowHandle() is window and native.windowNumber() == number
     assert view.geometry() == geometry and view.isVisible()
     view.hide()
@@ -35,6 +65,8 @@ def _verify_cocoa_pin(view, settle):
     view.pin_button.click()
     settle()
     assert native.level() == AppKit.NSNormalWindowLevel
+    assert native.collectionBehavior() == original_behavior
+    assert native.hidesOnDeactivate() == original_hides
 
 
 def run(argv,load_font):
@@ -46,16 +78,22 @@ def run(argv,load_font):
     from PySide6.QtWidgets import QApplication,QWidget
     from app_version import APP_VERSION
     from app_settings import SettingsStore
+    from translation_controller import TranslationController
     from translator_panel import TranslatorDialog
     from translator_store import TranslatorStore
     from translator_speech import TranslatorSpeech
     import ui_theme
     class TranslationFixture(QObject):
         completed=Signal(int,str,str)
-        def translate(self,epoch,text,target,**options):self.epoch=epoch
-        def polish(self,epoch,text,target,instruction,**options):self.epoch=epoch
-        def cancel(self):pass
-        def finish(self,text):self.completed.emit(self.epoch,text,'')
+        busy=False
+        def translate(self,epoch,text,target,**options):
+            self.epoch=epoch;self.target=target;self.busy=True
+        def polish(self,epoch,text,target,instruction,**options):self.epoch=epoch;self.busy=True
+        def cancel(self):self.busy=False
+        def finish(self,text):self.busy=False;self.completed.emit(self.epoch,text,'')
+    class ClipboardFixture(QObject):
+        copy_observed=Signal(object)
+        def set_local_observation(self,enabled):self.observing=enabled
     class SpeechFixture(QObject):
         voices_ready=Signal(int,object,str);completed=Signal(int,object,str);reset=Signal()
         def list_voices(self,epoch,language):self.voices_ready.emit(epoch,dict(voices=[dict(voice_id='fixture',name='QA voice')],pitch_supported=True,default_available=True),'')
@@ -79,13 +117,17 @@ def run(argv,load_font):
         while time.monotonic()<until:app.processEvents();time.sleep(.002)
     output=Path(argv[argv.index('--verify-output')+1]);capture=Path(argv[argv.index('--verify-capture')+1]) if '--verify-capture' in argv else None
     report=dict(ok=False,version=APP_VERSION,frozen=bool(getattr(sys,'frozen',False)),qt_platform=app.platformName(),real_provider=False,native_audio_access=False,native_clipboard_access=False)
-    view=None;shelf=None
+    view=None;shelf=None;clipboard_controller=None
     try:
         with tempfile.TemporaryDirectory(prefix='flickdock-translator-verify-') as directory:
             settings=SettingsStore(directory);settings.update(theme='dark');ui_theme.set_theme('dark');shelf=QWidget()
             store=TranslatorStore(directory,autoload=False);store.data['live']=False;api=TranslationFixture()
             speech=TranslatorSpeech(api=SpeechFixture(),player_factory=lambda owner:(PlayerFixture(owner),None))
-            view=TranslatorDialog(SimpleNamespace(settings=settings,shelf=shelf),api=api,store=store,detector=lambda text:'中文',speech=speech)
+            clipboard=ClipboardFixture();clipboard_api=TranslationFixture()
+            manager=SimpleNamespace(app=app,settings=settings,shelf=shelf,clipboard_sync=clipboard)
+            clipboard_controller=manager.translation=TranslationController(manager,api=clipboard_api,
+                detector=lambda text:'英语',sequence=lambda:1)
+            view=TranslatorDialog(manager,api=api,store=store,detector=lambda text:'中文',speech=speech)
             view.show();settle();view.source_editor.setPlainText('你好，请确认交付时间。');view.session.translate();api.finish('Hello, please confirm the delivery schedule.');settle()
             if sys.platform=='darwin':
                 group=view.caption_controls
@@ -112,6 +154,51 @@ def run(argv,load_font):
             for theme in ('light','dark'):
                 settings.update(theme=theme);ui_theme.set_theme(theme);view.refresh();settle();assert view._theme==theme
             view.hide();assert not view.session.debounce.isActive() and not speech.active
+            settings.update(translation_enabled=False)
+            view.show()
+            view.session.set_language('target','ja')
+            from live_translation import LiveEditorTranslation
+            from live_translation_editor import EditorState
+            from PySide6.QtCore import QRect
+            from unittest.mock import patch
+
+            class LiveTransport:
+                requests=[]
+                def request(self, method, path, done, *, data, **kwargs):
+                    self.requests.append((data,done));return object()
+                def cancel(self,ticket):
+                    return None
+
+            fixture=[EditorState(('verification-editor',),(65,160,410,90),'')]
+            live_transport=LiveTransport()
+            live=view.live_editor_translation=LiveEditorTranslation(
+                live_transport,store,view,probe=lambda cancel:fixture[0])
+            view.auto_clipboard_button.setEnabled(True)
+            assert not view.auto_clipboard_button.isChecked()
+            with patch('live_translation._editor_geometry',return_value=(QRect(*fixture[0].bounds),app.primaryScreen())):
+                view.auto_clipboard_button.click()
+                assert live.running and view.isVisible()
+                clipboard.copy_observed.emit(('text',{'text':'Synthetic clipboard text.'}))
+                deadline=time.monotonic()+2
+                while live.editor is None and time.monotonic()<deadline:settle(.01)
+                assert live.editor is not None and not live.card.isVisible()
+                assert not clipboard_api.busy and not live_transport.requests
+                fixture[0]=EditorState(fixture[0].identity,fixture[0].bounds,'输入测试。')
+                deadline=time.monotonic()+3
+                while not (live_transport.requests and live.card.isVisible()) and time.monotonic()<deadline:settle(.01)
+                assert live_transport.requests and live.card.isVisible()
+                data,finish=live_transport.requests[-1]
+                assert data['target']=='ja' and data['units'][0]['text']=='输入测试。'
+                view.close()
+                assert live.running and view.auto_clipboard_button.isChecked()
+                assert not view._live_activation_notice.isVisible()
+                finish(dict(operation='translate_units',units=[dict(id='0',text='テスト。')]),None);settle()
+                assert live.draft.result=='テスト。' and not clipboard.observing
+                view.show()
+                assert view.auto_clipboard_button.isChecked() and not view._live_activation_notice.isVisible()
+                view.auto_clipboard_button.click()
+                assert not live.running and not live.card.isVisible()
+            report['live_editor_translation']=True
             # Exercise the real bundled fastText binary/model, not only the
             # deterministic detector used by the UI fixture above.
             from translation_languages import detect_source
@@ -144,5 +231,6 @@ def run(argv,load_font):
     finally:
         if view is not None:view.shutdown();view.deleteLater()
         if shelf is not None:shelf.deleteLater()
+        if clipboard_controller is not None:clipboard_controller.close();clipboard_controller.pool.waitForDone(2000)
         app.processEvents();output.parent.mkdir(parents=True,exist_ok=True);output.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf8')
     return 0 if report['ok'] else 1

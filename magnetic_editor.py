@@ -1,53 +1,57 @@
 """Live monitor diagram and independent edge-region controls."""
 from copy import deepcopy
-from PySide6.QtCore import QEvent,QRectF,QTimer,Qt,Signal
-from PySide6.QtGui import QColor,QGuiApplication,QPainter,QPen
-from PySide6.QtWidgets import QWidget,QLabel,QPushButton,QVBoxLayout,QHBoxLayout,QGridLayout
-from magnetic_settings import EDGES,LABELS,default_edges,region_rect,validate
+from PySide6.QtCore import QEvent,QTimer,Qt,Signal
+from PySide6.QtGui import QGuiApplication,QPainter
+from PySide6.QtWidgets import QWidget,QLabel,QVBoxLayout,QHBoxLayout,QGridLayout
+from magnetic_settings import LABELS,default_edges,validate
 from display_triggers import display_id
 
 
-from monitor_diagram import MonitorDiagram
+from monitor_diagram import MonitorDiagram,apply_edge_theme,display_picker,edge_choices
 
 class MagneticEditor(QWidget):
     changed=Signal()
     def __init__(self,store,parent=None):
         super().__init__(parent);self.store=store;self._draft=store.magnetic_edges;self._loading=False;self.selected='left'
-        from app_settings import SettingsToggleSwitch,SettingsComboBox,SettingsSlider,SettingsSpinBox,_SettingsDivider,_SettingsParamCell
+        from app_settings import SettingsToggleSwitch,SettingsSlider,SettingsSpinBox,_SettingsDivider,_SettingsParamCell
         box=QVBoxLayout(self);box.setContentsMargins(14,12,14,14);box.setSpacing(12)
         header=QHBoxLayout();title=QLabel('文件边缘磁吸',self);title.setObjectName('settingsSection');header.addWidget(title,1)
-        self.toggle=SettingsToggleSwitch('',self);self.toggle.setMinimumSize(44,32);self.toggle.setMaximumSize(44,32);self.toggle.setAccessibleName('开启文件边缘磁吸');header.addWidget(self.toggle);box.addLayout(header)
+        self.toggle=SettingsToggleSwitch('',self);self.toggle.setFixedSize(44,32);self.toggle.setAccessibleName('开启文件边缘磁吸')
+        self.toggle.setToolTip('拖动文件靠近已启用的屏幕边缘时，显示磁吸入口。')
+        self.diagram=MonitorDiagram(self)
+        header.addWidget(self.toggle);box.addLayout(header)
         box.addWidget(_SettingsDivider(self))
-        screen_cell=_SettingsParamCell(self,role='card',radius=14);line=QHBoxLayout(screen_cell);line.setContentsMargins(12,8,12,8);line.setSpacing(10)
-        screen_lbl=QLabel('显示器',screen_cell);screen_lbl.setObjectName('settingsDetail');line.addWidget(screen_lbl,1)
-        self.screen_combo=SettingsComboBox(screen_cell);self.screen_combo.setMinimumWidth(190);line.addWidget(self.screen_combo);box.addWidget(screen_cell)
-        self.diagram=MonitorDiagram(self);box.addWidget(self.diagram)
+        screen_cell,self.screen_combo=display_picker(self);box.addWidget(screen_cell)
+        box.addWidget(self.diagram)
         box.addWidget(_SettingsDivider(self))
         ctrl_row=QHBoxLayout();ctrl_row.setSpacing(10)
-        directions=QHBoxLayout();directions.setSpacing(4);self.edge_buttons={}
-        for edge in EDGES:
-            button=QPushButton(LABELS[edge],self);button.setCheckable(True);button.setAutoExclusive(True)
-            button.setObjectName('settingsLink');button.clicked.connect(lambda _,edge=edge:self.select(edge));directions.addWidget(button)
-            self.edge_buttons[edge]=button
+        directions,self.edge_buttons=edge_choices(self,self.select)
         ctrl_row.addLayout(directions);ctrl_row.addStretch(1)
         self.edge_label=QLabel(self);ctrl_row.addWidget(self.edge_label)
         self.edge_toggle=SettingsToggleSwitch('',self);self.edge_toggle.setMinimumSize(44,32);self.edge_toggle.setMaximumSize(44,32);self.edge_toggle.setAccessibleName('启用当前磁吸边缘');ctrl_row.addWidget(self.edge_toggle)
+        self.edge_toggle.setToolTip('单独启用或停用当前显示器选中的边缘。')
         box.addLayout(ctrl_row)
         self.controls={};self.sliders={};self.labels={}
         grid=QGridLayout();grid.setHorizontalSpacing(10);grid.setVerticalSpacing(10)
-        for index,(key,label,low,high,suffix) in enumerate((('width','触发宽度',8,240,' px'),('length','区域长度',5,100,' %'),('position','上下位置',0,100,' %'))):
+        for index,(key,label,low,high,suffix,help_text) in enumerate((
+            ('width','触发宽度',8,240,' px','设置从屏幕边缘向内多远开始吸附。'),
+            ('length','区域长度',5,100,' %','设置可触发磁吸的区域占该边缘的百分比。'),
+            ('position','上下位置',0,100,' %','沿选中的边缘移动磁吸区域。'),
+        )):
             panel=_SettingsParamCell(self,role='card',radius=14);layout=QVBoxLayout(panel);layout.setContentsMargins(12,10,12,10);layout.setSpacing(6)
             row=QHBoxLayout();text=QLabel(label,panel);row.addWidget(text,1);self.labels[key]=text
             spin=SettingsSpinBox(panel);spin.setRange(low,high);spin.setSuffix(suffix);spin.setFixedSize(84,28);spin.setAccessibleName('磁吸'+label);row.addWidget(spin);layout.addLayout(row)
             slider=SettingsSlider(Qt.Horizontal,panel);slider.setRange(low,high);slider.setFixedHeight(22);slider.setAccessibleName('磁吸'+label);layout.addWidget(slider)
+            for control in (text,spin,slider):
+                control.setToolTip(help_text);control.setAccessibleDescription(help_text)
             slider.valueCaption=lambda value,unit=suffix:f'{value}{unit}'
             spin.valueChanged.connect(slider.setValue);slider.valueChanged.connect(spin.setValue)
             spin.valueChanged.connect(self.edit_current);self.controls[key]=spin;self.sliders[key]=slider
             grid.addWidget(panel,index//2,0 if index==2 else index%2,1,2 if index==2 else 1)
         box.addLayout(grid)
-        hint=QLabel('点击显示器边缘开关磁吸；下方可分别调整每条边。',self);hint.setObjectName('settingsDetail');hint.setWordWrap(True);box.addWidget(hint)
+        hint=QLabel('点击示意图选择要调整的边缘，使用旁边的开关启用或停用。',self);hint.setObjectName('settingsDetail');hint.setWordWrap(True);box.addWidget(hint)
         self.toggle.toggled.connect(self.master_changed);self.edge_toggle.toggled.connect(self.edit_current)
-        self.diagram.edge_clicked.connect(self.toggle_edge);self.screen_combo.currentIndexChanged.connect(self.load_current)
+        self.diagram.edge_clicked.connect(self.select);self.screen_combo.currentIndexChanged.connect(self.load_current)
         app=QGuiApplication.instance();app.screenAdded.connect(self.refresh_screens);app.screenRemoved.connect(self.refresh_screens)
         self._fit_timer=QTimer(self);self._fit_timer.setSingleShot(True);self._fit_timer.timeout.connect(self._fit_height)
         self.refresh_screens();self.load_values();self.apply_theme(store.theme);self._fit_height()
@@ -95,11 +99,6 @@ class MagneticEditor(QWidget):
         rows=deepcopy(self.rows());rows[self.selected]=dict(enabled=self.edge_toggle.isChecked(),**{key:control.value() for key,control in self.controls.items()})
         self._draft['displays'][self.key()]=rows;self.diagram.set_values(rows,self._draft['enabled'],self.selected);self.changed.emit()
 
-    def toggle_edge(self,edge):
-        if not self.key():return
-        rows=deepcopy(self.rows());rows[edge]['enabled']=not rows[edge]['enabled'];self._draft['displays'][self.key()]=rows
-        self.selected=edge;self.load_current();self.changed.emit()
-
     def master_changed(self,value):
         if self._loading:return
         self._draft['enabled']=bool(value);self.diagram.set_values(self.rows(),value,self.selected);self.changed.emit()
@@ -111,13 +110,7 @@ class MagneticEditor(QWidget):
         paint_rounded_surface(p,self.rect(),18,qss_color(c['subcard']),qss_color(c['border']));p.end()
 
     def apply_theme(self,theme):
-        from native_ui_common import colors as ui_colors
-        c=ui_colors(theme)
-        for button in self.edge_buttons.values():
-            button.setFixedHeight(28)
-            button.setStyleSheet(f'QPushButton{{background:{c["card"]};color:{c["secondary"]};border:1px solid {c["border"]};border-radius:14px;padding:3px 12px;font-size:12px;}}'
-                f'QPushButton:checked{{background:{c["segment_selected"]};color:{c["segment_selected_ink"]};border-color:{c["segment_selected"]};font-weight:600;}}'
-                f'QPushButton:hover:!checked{{background:{c["control_hover"]};color:{c["text"]};}}')
+        apply_edge_theme(self.edge_buttons,theme)
         self.diagram.dark=theme=='dark';self.diagram.update()
         for control in (self.toggle,self.edge_toggle,self.screen_combo,*self.controls.values(),*self.sliders.values()):
             control.dark=theme=='dark';control.update()

@@ -68,6 +68,10 @@ def paint_surface_shadow(painter,rect,cache,blur=28.0,offset=None,color=None,*,r
     painter.save(); painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
     for row in range(3):
         for column in range(3):
+            # The center tile lies entirely inside the cleared opening. A
+            # scaled transparent blit still visits every destination pixel.
+            if row==column==1 and painter.compositionMode()==QPainter.CompositionMode_SourceOver:
+                continue
             painter.drawPixmap(QRectF(dx[column],dy[row],dx[column+1]-dx[column],dy[row+1]-dy[row]),
                                image,QRectF(sx[column],sy[row],sx[column+1]-sx[column],sy[row+1]-sy[row]))
     painter.restore()
@@ -330,7 +334,7 @@ class SurfaceMorph(QObject):
         self.prepare = prepare
         self.settle = settle
         self.animation = QVariantAnimation(self)
-        self._frames = FramePulse(self)
+        self._frames = FramePulse(self,follow_refresh_rate=True)
         self._frames.timeout.connect(self._advance)
         # Cocoa may suspend display callbacks while another app covers the
         # shelf. Finish once at the deadline so the compositor and hit-test

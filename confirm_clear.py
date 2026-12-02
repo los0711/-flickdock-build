@@ -265,11 +265,18 @@ class ClearConfirmOverlay(QWidget):
         if not self.active:
             return False
         kind = event.type()
-        if watched in (self.owner, self.card) and kind in (QEvent.Type.Move, QEvent.Type.Resize):
+        # The card can sit below a moving intermediate container. Follow that
+        # geometry and the panel's size hint without measuring text at paint time.
+        if (kind in (QEvent.Type.Move, QEvent.Type.Resize) and isinstance(watched,QWidget)
+                and (watched is self.card or watched is self.owner or watched.isAncestorOf(self.card))):
             self._layout_overlay()
-            self.raise_()
-        elif watched is self.owner and kind == QEvent.Type.Paint:
+        elif watched is self.panel and kind == QEvent.Type.LayoutRequest:
             self._layout_overlay()
+        elif (kind in (QEvent.Type.Show,QEvent.Type.ZOrderChange) and isinstance(watched,QWidget)
+              and watched is not self and watched.parentWidget() is self.owner
+              and not watched.isWindow() and watched.isVisible()):
+            # Keep sibling overlays below the modal input surface even if
+            # they appear or are raised after the confirmation opens.
             self.raise_()
         elif watched in (self.owner, self.card) and kind in (QEvent.Type.Hide, QEvent.Type.Close):
             self.cancel()

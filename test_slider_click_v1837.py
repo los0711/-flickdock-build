@@ -31,9 +31,10 @@ class SliderClickTests(unittest.TestCase):
 
     def test_all_visible_settings_tracks_change_their_paired_values(self):
         rows=list(self.dialog.display_trigger_editor.rows.values());self.assertTrue(rows)
-        group=rows[0];group.set_expanded(True,animate=False);w.flush()
+        group=rows[0];w.flush()
         pairs=[(self.dialog.shake_sensitivity_slider,self.dialog.shake_sensitivity_spin)]
-        pairs.extend((group.sliders[key],group.controls[key]) for key in ('position','length','thickness','opacity'))
+        pairs.extend((group.sliders[key],group.controls[key]) for key in ('position','thickness','opacity'))
+        pairs.append((group.percent_slider,group.length_percent))
         for slider,field in pairs:
             self.dialog.scroll.ensureWidgetVisible(slider);w.flush()
             for fraction in (.1,.5,.9):

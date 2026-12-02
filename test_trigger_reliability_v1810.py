@@ -17,7 +17,7 @@ os.environ['APPDATA'] = _import_profile.name
 from PySide6.QtCore import QMimeData, QPoint, QTimer, Qt, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDesktopServices
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QFileDialog, QLineEdit, QPushButton, QSystemTrayIcon
 
 import app_settings
 import flickdock
@@ -42,12 +42,13 @@ class TriggerReliabilityTests(unittest.TestCase):
         with patch.object(WindowFade,'enabled',return_value=True),patch('native_ui_common.reduced_motion',return_value=False):
             # Reproduce a window without a first paint, as when settings is
             # occluded. This also avoids relying on offscreen native exposure.
-            dialog.setUpdatesEnabled(False);dialog.show();APP.processEvents()
-            # The snapshot is taken synchronously, so no capture is deferred
-            # before the first visible frame anymore.
-            self.assertFalse(dialog._window_fade._awaiting_capture)
+            dialog.setUpdatesEnabled(False);dialog.show()
+            # No opening snapshot exists until the first paint. Closing here
+            # must cancel that pending capture and still restore the edge.
+            self.assertTrue(dialog._window_fade._awaiting_capture)
             self.assertIsNotNone(manager._dock_preview_values)
             dialog.close();dialog._window_fade.animation._frames.stop()
+            self.assertFalse(dialog._window_fade._awaiting_capture)
             settle(lambda:not dialog.isVisible());dialog.setUpdatesEnabled(True)
         self.assertIsNone(manager._dock_preview_values);self.assertFalse(manager.settings_open())
         manager.edge_suppressed=True
@@ -153,6 +154,63 @@ class TriggerReliabilityTests(unittest.TestCase):
             pointer.return_value = trigger
             manager.poll()
             reveal.assert_called_once_with()
+
+    def test_cocoa_outermost_sample_still_hits_the_exact_trigger_span(self):
+        manager = self.manager
+        manager.settings.update(dock_edge='right', dock_position=50, dock_length=80)
+        manager.update_handles()
+        trigger = manager.edge.geometry()
+        outside = QPoint(trigger.right()+1, trigger.bottom()+25)
+        inside = QPoint(trigger.right()+1, trigger.center().y())
+        darwin = SimpleNamespace(platform='darwin')
+        with patch.object(flickdock, 'sys', darwin), \
+             patch.object(flickdock, 'native_input_available', return_value=False), \
+             patch.object(flickdock, 'mouse_buttons_mask', return_value=0), \
+             patch.object(flickdock.QCursor, 'pos', return_value=outside) as pointer, \
+             patch.object(manager, 'show_docked') as reveal:
+            manager.poll()
+            reveal.assert_not_called()
+            pointer.return_value = inside
+            manager.poll()
+            reveal.assert_called_once_with()
+
+    def test_cocoa_file_probe_cannot_open_the_shelf_in_the_magnetic_band(self):
+        manager = self.manager
+        display = manager.edge.display.geometry()
+        manager.settings.update(dock_edge='right', dock_position=50, dock_length=80)
+        manager.update_handles()
+        position = QPoint(display.right()-6, display.center().y()+85)
+        self.assertTrue(manager.edge_absorb.armed(position))
+        self.assertFalse(manager.edge.file_preview_region().contains(position))
+        manager.was_down = True
+        manager._content_gesture_at = 1.0
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(Path(self.profile.name)/'dragged.txt'))])
+        with patch.object(flickdock, 'sys', SimpleNamespace(platform='darwin')), \
+             patch.object(flickdock.QCursor, 'pos', return_value=position), \
+             patch.object(manager, '_pointer_dragging', return_value=True), \
+             patch.object(manager.shelf, 'show_transient') as show:
+            self.assertTrue(manager.drag_gate.arm(position))
+            event = QDragEnterEvent(manager.drag_gate.probe.mapFromGlobal(position),
+                                    Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier)
+            manager.drag_gate.probe.dragEnterEvent(event)
+            APP.processEvents()
+            self.assertTrue(event.isAccepted())
+            show.assert_not_called()
+
+    def test_hidden_magnetic_intake_does_not_reopen_a_hiding_shelf(self):
+        manager = self.manager
+        shelf = manager.shelf
+        source = Path(self.profile.name)/'magnetic.txt'
+        source.write_bytes(b'magnetic fixture')
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(source))])
+        shelf.visible_state = 'hiding'
+        with patch.object(shelf, '_show_at') as show:
+            self.assertTrue(shelf.receive_mime('permanent', mime, reveal=False))
+            self.assertEqual(shelf.files['permanent'].count(str(source)),1)
+            show.assert_not_called()
+        self.assertFalse(shelf.incoming_drop)
 
     def test_shake_keeps_empty_trigger_and_edge_drag_hands_off_the_same_shelf(self):
         manager=self.manager;manager.motion=False;manager.settings.update(trigger_view='compact')
@@ -490,11 +548,23 @@ class TriggerReliabilityTests(unittest.TestCase):
                             if isinstance(widget,QFileDialog) and widget.isVisible():widget.reject()
                         return
                     seen.append(True)
-                    if archive=='save':chooser.selectFile(str(destination));chooser.accept()
+                    if archive=='save':
+                        chooser.setDirectory(str(destination.parent))
+                        chooser.findChild(QLineEdit,'fileNameEdit').setText(destination.name)
+                        buttons=chooser.findChild(QDialogButtonBox)
+                        QTest.mouseClick(buttons.button(QDialogButtonBox.Save),Qt.LeftButton)
                     else:chooser.reject()
-                QTimer.singleShot(0,finish_picker)
+                # Interact once the chooser's nested exec() is running. A timer
+                # posted before the press can otherwise reject it inside show().
+                QTimer.singleShot(30,finish_picker)
+                watchdog=QTimer();watchdog.setSingleShot(True)
+                def picker_timeout():
+                    seen.append('timeout')
+                    if shelf._zip_dialog:shelf._zip_dialog.reject()
+                watchdog.timeout.connect(picker_timeout);watchdog.start(4000)
                 self.assertTrue(preview.zip_button.isEnabled())
                 QTest.mouseClick(preview.zip_button,Qt.LeftButton);APP.processEvents()
+                watchdog.stop()
                 self.assertEqual(seen,[True]);self.assertFalse(shelf._archive_choosing)
                 if archive=='save':
                     deadline=time.monotonic()+5

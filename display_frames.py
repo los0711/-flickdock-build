@@ -1,18 +1,19 @@
 """One native update-request clock per QWidget window, idle without animations."""
-from weakref import WeakSet
+from functools import cache
+from weakref import WeakSet, ref
+import logging
 import math
 import sys
 import time
 
-from PySide6.QtCore import QAbstractAnimation,QAbstractNativeEventFilter,QEvent,QMetaObject,QObject,Qt,QTimer,Signal,Slot,QVariantAnimation
+from PySide6.QtCore import QAbstractAnimation,QCoreApplication,QEvent,QMetaObject,QObject,Qt,QTimer,Signal,Slot,QVariantAnimation
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QWidget
 from shiboken6 import isValid
 from frame_diagnostics import for_window as frame_trace_for,normalize_refresh_rate
 
 
-LOCKED_FRAME_RATE_HZ=60.
-FRAME_GATE_EPSILON_SECONDS=.0005
+LOG=logging.getLogger(__name__)
 # One animation step per presented frame. Native requestUpdate on Windows is a
 # 5 ms polling timer, so an ungated clock ticks far faster than the display and
 # spends the whole frame budget rendering intermediate states that DWM never
@@ -20,103 +21,114 @@ FRAME_GATE_EPSILON_SECONDS=.0005
 # to compensate for requestUpdate delivery latency.
 FRAME_REQUEST_LEAD_SECONDS=.005
 STALL_RECOVERY_MS=140
-WM_POWERBROADCAST=0x0218
-PBT_APMPOWERSTATUSCHANGE=0x000A
-PBT_APMRESUMEAUTOMATIC=0x0012
-_on_battery=False
 _window_clocks=WeakSet()
 
 
-class FrameRateGate:
-    """Drop native pulses when capped; never synthesize extra display frames."""
-    def __init__(self):self.next_due=None;self.last_time=None
-    def reset(self):self.next_due=None;self.last_time=None
-    def allows(self,now,capped):
-        if not capped:self.reset();return True
-        if self.last_time is not None and now<self.last_time:self.reset()
-        self.last_time=now
-        period=1./LOCKED_FRAME_RATE_HZ
-        if self.next_due is None:
-            self.next_due=now+period;return True
-        if now+FRAME_GATE_EPSILON_SECONDS<self.next_due:return False
-        steps=max(1,math.floor((now-self.next_due)/period)+1)
-        self.next_due+=steps*period
-        return True
+def has_active_window_frames():
+    return any(isValid(clock) and clock.pulses and clock.window.isVisible()
+               and not clock.window.isMinimized() for clock in _window_clocks)
 
 
-def _reset_frame_gates():
-    for clock in tuple(_window_clocks):
-        if isValid(clock):clock.gate.reset();clock.schedule()
+@cache
+def _cocoa_link_target():
+    import objc
+    from Foundation import NSObject
+
+    class FlickDockDisplayLinkTarget(NSObject):
+        @objc.typedSelector(b'v@:@')
+        def flickDockDisplayLinkTick_(self,sender):
+            clock=self.clock()
+            if clock is not None and isValid(clock):clock._cocoa_tick(sender)
+
+    return FlickDockDisplayLinkTarget
 
 
-def _set_on_battery(value):
-    global _on_battery
-    value=bool(value)
-    if value!=_on_battery:
-        _on_battery=value;_reset_frame_gates()
-
-
-def _query_on_battery():
-    if sys.platform!='win32':return False
+@cache
+def _windows_frame_timer_type():
     import ctypes
     from ctypes import wintypes
-    class PowerStatus(ctypes.Structure):
-        _fields_=[('ac',ctypes.c_ubyte),('flags',ctypes.c_ubyte),('percent',ctypes.c_ubyte),
-                  ('system',ctypes.c_ubyte),('lifetime',wintypes.DWORD),('full_lifetime',wintypes.DWORD)]
-    status=PowerStatus()
-    try:query=ctypes.WinDLL('kernel32',use_last_error=True).GetSystemPowerStatus
-    except (OSError,AttributeError):return False
-    query.argtypes=[ctypes.POINTER(PowerStatus)];query.restype=wintypes.BOOL
-    return bool(query(ctypes.byref(status)) and status.ac==0)
+    from PySide6.QtCore import QWinEventNotifier
+    from shiboken6 import VoidPtr
 
+    kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+    kernel.CreateWaitableTimerExW.argtypes=[ctypes.c_void_p,wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD]
+    kernel.CreateWaitableTimerExW.restype=wintypes.HANDLE
+    kernel.SetWaitableTimer.argtypes=[wintypes.HANDLE,ctypes.POINTER(ctypes.c_longlong),wintypes.LONG,
+                                     ctypes.c_void_p,ctypes.c_void_p,wintypes.BOOL]
+    kernel.SetWaitableTimer.restype=wintypes.BOOL
+    for func in (kernel.CancelWaitableTimer,kernel.CloseHandle):
+        func.argtypes=[wintypes.HANDLE]
+        func.restype=wintypes.BOOL
 
-class _PowerEvents(QAbstractNativeEventFilter):
-    def nativeEventFilter(self,event_type,message):
-        if bytes(event_type) in (b'windows_generic_MSG',b'windows_dispatcher_MSG'):
-            import ctypes
-            from ctypes import wintypes
-            try:address=int(message)
-            except (TypeError,ValueError,OverflowError):return False,0
-            if not address:return False,0
-            native=wintypes.MSG.from_address(address)
-            if native.message==WM_POWERBROADCAST and native.wParam in (PBT_APMPOWERSTATUSCHANGE,PBT_APMRESUMEAUTOMATIC):
-                _set_on_battery(_query_on_battery())
-        return False,0
+    class WindowsFrameTimer(QWinEventNotifier):
+        """Auto-reset high-resolution timer delivered on Qt's GUI thread."""
+        def __init__(self,parent,callback):
+            # CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, SYNCHRONIZE | TIMER_MODIFY_STATE.
+            handle=kernel.CreateWaitableTimerExW(None,None,0x2,0x100002)
+            if not handle:
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                super().__init__(VoidPtr(handle),parent)
+            except (RuntimeError,TypeError,ValueError):
+                kernel.CloseHandle(handle)
+                raise
+            self._timer_handle=handle
+            self._callback=callback
+            self._armed=False
+            self.destroyed.connect(lambda:kernel.CloseHandle(handle))
 
+        def start(self,seconds):
+            due=ctypes.c_longlong(-max(1,round(seconds*10_000_000)))
+            self._armed=bool(kernel.SetWaitableTimer(self._timer_handle,ctypes.byref(due),0,None,None,False))
+            return self._armed
 
-def configure_power_monitor(app):
-    """Read battery state once and update it on Windows power notifications."""
-    if sys.platform!='win32' or app.platformName()!='windows':return
-    _set_on_battery(_query_on_battery())
-    if not getattr(app,'_flickdock_power_events',None):
-        app._flickdock_power_events=_PowerEvents()
-        app.installNativeEventFilter(app._flickdock_power_events)
+        def stop(self):
+            if self._armed:
+                self._armed=False
+                kernel.CancelWaitableTimer(self._timer_handle)
+
+        def isActive(self):
+            return self._armed
+
+        def event(self,event):
+            if event.type()==QEvent.WinEventAct:
+                super().event(event)  # Re-register the one-shot native wait.
+                if self._armed:
+                    self._armed=False
+                    self._callback()
+                return True
+            return super().event(event)
+
+    return WindowsFrameTimer
 
 
 class WindowFrames(QObject):
     """One frame clock per native window, paced to the display it is shown on.
 
-    Windows' native requestUpdate is a 5 ms polling timer that also flushes a
-    frame each time, so an ungated clock asks for ~200 frames per second on
-    every monitor and spends its budget rendering states DWM never shows.
-    After each dispatched step the next native request is scheduled one display
-    period later (shortened by the request latency), giving one animated step
-    per presented frame on 60, 75, 120, 144 and 240 Hz displays without a fixed
-    16 ms timer. Offscreen/minimal backends keep the immediate request loop.
+    Cocoa supplies display-linked callbacks. Windows schedules deadlines with
+    a high-resolution waitable timer at the current screen's refresh rate.
+    A dispatch is an application frame attempt, not a presentation timestamp.
+    Offscreen/minimal backends keep the immediate request loop.
     """
     def __init__(self, window):
         super().__init__(window)
         self.window = window
         self.pulses = WeakSet()
+        self._paint_targets=set()
         self.handle = None
         self.pending = False
         self.dispatching = False
         self.queued = False
-        self.gate=FrameRateGate();self._reduced_motion=False
         self._screen=None;self.refresh_hz=None
         # Offscreen/minimal backends have no presentation clock to follow and
         # are used by the deterministic frame tests, so they keep every request.
-        self._display_paced=QGuiApplication.platformName() not in ('offscreen','minimal')
+        platform=QGuiApplication.platformName()
+        self._display_paced=platform not in ('offscreen','minimal')
+        self._use_cocoa_link=platform=='cocoa'
+        self._flush_paced_paint=platform in ('windows','cocoa')
+        self._cocoa_link=None
+        self._windows_timer=None
+        self._try_windows_timer=platform=='windows'
         self._last_dispatch=0.0
         self._next_frame_at=0.0
         self._cadence=QTimer(self);self._cadence.setSingleShot(True)
@@ -130,8 +142,6 @@ class WindowFrames(QObject):
 
     def add(self, pulse):
         if not self.pulses:
-            from native_ui_common import reduced_motion
-            self._reduced_motion=bool(reduced_motion());self.gate.reset()
             self._last_dispatch=0.0;self._next_frame_at=0.0
         self.pulses.add(pulse)
         self.schedule()
@@ -140,6 +150,7 @@ class WindowFrames(QObject):
         self.pulses.discard(pulse)
         if not self.pulses:
             self._cancel_stall_timer();self._cancel_cadence_timer()
+            self._stop_cocoa_link()
             if self.trace is not None:self.trace.end_phase()
 
     def _trace_phase(self):
@@ -165,6 +176,7 @@ class WindowFrames(QObject):
             except (RuntimeError,TypeError):pass
         self._screen=None
         self._cancel_stall_timer();self._cancel_cadence_timer()
+        self._stop_cocoa_link()
 
     def _screen_changed(self,screen):
         if screen is not self._screen:
@@ -178,7 +190,7 @@ class WindowFrames(QObject):
 
     def _screen_rate_changed(self,*_):
         self.refresh_hz=normalize_refresh_rate(self._screen.refreshRate()) if self._screen is not None and isValid(self._screen) and hasattr(self._screen,'refreshRate') else None
-        self.gate.reset();self._last_dispatch=0.0;self._next_frame_at=0.0;self._cancel_cadence_timer()
+        self._last_dispatch=0.0;self._next_frame_at=0.0;self._cancel_cadence_timer()
         # The old cadence was cancelled above; keep an active animation alive
         # when the window moves to a screen with a different refresh rate.
         if self._display_paced and self.window.isVisible() and not self.window.isMinimized():self.schedule()
@@ -186,30 +198,121 @@ class WindowFrames(QObject):
     def display_period(self):
         """The presented-frame interval in seconds, or 0 when unpaced."""
         if not self._display_paced:return 0.0
-        if _on_battery or self._reduced_motion:return 1.0/LOCKED_FRAME_RATE_HZ
         hz=self.refresh_hz or 60.0
-        return 1.0/max(30.0,float(hz))
+        return 1.0/float(hz)
 
     def schedule(self):
         if self.queued or self.pending or self.dispatching or not self.pulses:
+            return
+        if self._use_cocoa_link:
+            if self._cocoa_link is None:
+                self.queued=True
+                QMetaObject.invokeMethod(self,'_start_cocoa_link',Qt.QueuedConnection)
             return
         if self.display_period():
             # Paced backends dispatch from the cadence timer below. The native
             # requestUpdate timer is coalesced to ~16 ms once the process is
             # idle or not foreground, which would halve the intended cadence.
-            if not self._cadence.isActive():self._arm_cadence_timer(.001)
+            if not self._cadence_active():self._arm_cadence_timer(.001)
             return
         self.queued = True
         # Run after QWidgetWindow has flushed the preceding frame. Filtering
         # UpdateRequest must never consume Qt's own backing-store processing.
         QMetaObject.invokeMethod(self, 'request_next', Qt.QueuedConnection)
 
+    @Slot()
+    def _start_cocoa_link(self):
+        self.queued=False
+        if not self.pulses or not self.window.isVisible() or self.window.isMinimized() or self._cocoa_link is not None:
+            return
+        handle=self._bind_handle()
+        if handle is None or not handle.isExposed():
+            return
+        candidate=None
+        try:
+            import ctypes
+            import objc
+            from Foundation import NSRunLoop, NSRunLoopCommonModes
+            import Quartz
+            view=objc.objc_object(c_void_p=ctypes.c_void_p(int(handle.winId())))
+            native=view.window()
+            screen=native.screen() if native is not None else None
+            if screen is None or not hasattr(screen,'displayLinkWithTarget_selector_'):
+                raise AttributeError('NSScreen display link is unavailable')
+            callback=_cocoa_link_target().alloc().init()
+            callback.clock=ref(self)
+            candidate=screen.displayLinkWithTarget_selector_(callback,b'flickDockDisplayLinkTick:')
+            if not isinstance(candidate,Quartz.CADisplayLink):
+                raise RuntimeError('Could not create the Cocoa display link')
+            make_range=getattr(Quartz,'CAFrameRateRangeMake',None)
+            if make_range is not None and hasattr(screen,'maximumFramesPerSecond') and hasattr(candidate,'setPreferredFrameRateRange_'):
+                maximum=screen.maximumFramesPerSecond()
+                if maximum>0:
+                    try:candidate.setPreferredFrameRateRange_(make_range(min(60,maximum),maximum,maximum))
+                    except (TypeError,ValueError):
+                        LOG.debug('Cocoa kept the system default display-link range')
+            self._cocoa_link=candidate
+            candidate.addToRunLoop_forMode_(NSRunLoop.mainRunLoop(),NSRunLoopCommonModes)
+            self._arm_stall_timer()
+            # A freshly exposed Cocoa window may wait several refreshes for
+            # its first display-link pulse. Keep the first visible motion
+            # moving on the screen cadence while the native link starts.
+            self._arm_cadence_timer(self.display_period())
+        except Exception as error:
+            from platform_native import _recoverable_native_window_error
+            if candidate is not None:candidate.invalidate()
+            self._cocoa_link=None
+            if not _recoverable_native_window_error(error):raise
+            LOG.warning('Cocoa display link unavailable (%s): %s',type(error).__name__,error)
+            self._use_cocoa_link=False
+            self.schedule()
+
+    def _stop_cocoa_link(self):
+        link,self._cocoa_link=self._cocoa_link,None
+        if link is not None:link.invalidate()
+
+    def _cocoa_tick(self, sender):
+        if sender != self._cocoa_link or self.dispatching:return
+        if not self.pulses or not self.window.isVisible() or self.window.isMinimized():
+            self._stop_cocoa_link()
+            return
+        starting=bool(self._stall_timer)
+        self._cancel_stall_timer()
+        now=time.perf_counter()
+        if starting:
+            self._cancel_cadence_timer();self._next_frame_at=0.0
+            if self._last_dispatch and now-self._last_dispatch<self.display_period()/2:
+                return
+        if self.trace is not None:self.trace.update_request(self._trace_phase())
+        if self.trace is not None:self.trace.dispatched()
+        self._last_dispatch=now
+        self._dispatch_pulses()
+        # Consume only the dirty QWidget region queued by the callbacks.
+        # QWindow.requestUpdate would instead force an entire-window repaint.
+        self._flush_dirty()
+
+    def paint_with_frame(self,widget):
+        if self.dispatching and self._flush_paced_paint:
+            target=widget.window()
+            if target is not self.window:self._paint_targets.add(target)
+
+    def _flush_dirty(self):
+        targets=tuple(self._paint_targets)
+        self._paint_targets.clear()
+        for window in (self.window,*targets):
+            if isValid(window) and window.isVisible() and not window.isMinimized():
+                QCoreApplication.sendPostedEvents(window,QEvent.UpdateRequest)
+
     def _cancel_stall_timer(self):
         if self._stall_timer:
             self.killTimer(self._stall_timer);self._stall_timer=0
 
+    def _cadence_active(self):
+        return self._cadence.isActive() or (self._windows_timer is not None and self._windows_timer.isActive())
+
     def _cancel_cadence_timer(self):
         if self._cadence.isActive():self._cadence.stop()
+        if self._windows_timer is not None:self._windows_timer.stop()
 
     def _arm_cadence_timer(self,seconds=0.0):
         self._cancel_cadence_timer()
@@ -221,6 +324,16 @@ class WindowFrames(QObject):
         # Split a longer wait into a <=13 ms chunk plus the remainder so 60 Hz
         # (16.7 ms) stays at its real period instead of drifting to ~15.4 ms.
         remaining=self._next_frame_at-time.perf_counter()
+        if self._try_windows_timer:
+            if self._windows_timer is None:
+                try:
+                    self._windows_timer=_windows_frame_timer_type()(self,self._cadence_fired)
+                except (ImportError,OSError,RuntimeError,TypeError,ValueError) as error:
+                    self._try_windows_timer=False
+                    LOG.debug('High-resolution Windows frame timer unavailable: %s',type(error).__name__)
+            if self._windows_timer is not None:
+                if self._windows_timer.start(remaining):return
+                self._try_windows_timer=False
         ms=min(13,max(1,round(remaining*1000)))
         self._cadence.start(ms)
 
@@ -229,6 +342,8 @@ class WindowFrames(QObject):
         self._stall_timer=self.startTimer(STALL_RECOVERY_MS)
 
     def _dispatch_pulses(self):
+        trace=self.trace
+        started=time.perf_counter() if trace is not None else None
         self.dispatching = True
         try:
             for pulse in tuple(self.pulses):
@@ -240,6 +355,7 @@ class WindowFrames(QObject):
                     self.pulses.discard(pulse)
         finally:
             self.dispatching = False
+            if started is not None:trace.dispatch_cost((time.perf_counter()-started)*1000,len(self.pulses))
 
     def _cadence_fired(self):
         now=time.perf_counter()
@@ -256,12 +372,21 @@ class WindowFrames(QObject):
         if handle is None or not handle.isExposed():
             # Wait for the Expose event, which resets the cadence.
             return
-        if self.trace is not None:
-            self.trace.update_request(self._trace_phase(),capped=_on_battery or self._reduced_motion)
-            self.trace.dispatched()
         deadline=self._next_frame_at
+        if self.trace is not None:
+            self.trace.update_request(self._trace_phase())
+            self.trace.cadence_delay(max(0.,(now-deadline)*1000) if deadline else 0.)
+            self.trace.dispatched()
         self._last_dispatch=now
         self._dispatch_pulses()
+        # Windows OLE can keep dispatching native timers while deferring
+        # posted QWidget updates. Flush only this host's dirty paint request
+        # so its backing store consumes the state from the same display step.
+        if self._flush_paced_paint:
+            deferred=(sys.platform=='win32' and self.pulses
+                      and all(pulse.defer_paint for pulse in self.pulses))
+            if deferred:self._paint_targets.clear()
+            else:self._flush_dirty()
         if not self.pulses:return
         if self._next_frame_at!=deadline or self.display_period()!=period:
             self.schedule()
@@ -275,7 +400,13 @@ class WindowFrames(QObject):
 
     def timerEvent(self, event):
         if event.timerId()==self._stall_timer:
-            self._stall_timer=0
+            self.killTimer(self._stall_timer);self._stall_timer=0
+            if self._cocoa_link is not None:
+                LOG.warning('Cocoa display link did not deliver its first frame')
+                self._stop_cocoa_link()
+                self._use_cocoa_link=False
+                self.schedule()
+                return
             if not self.pending:return
             # A requested native frame never arrived (an occluded window, a
             # dropped UpdateRequest or a paused compositor). Leaving pending
@@ -334,19 +465,24 @@ class WindowFrames(QObject):
             if kind in (QEvent.Show, QEvent.WinIdChange, QEvent.WindowStateChange):
                 self.pending = False;self._cancel_stall_timer();self._cancel_cadence_timer()
                 self._last_dispatch=0.0;self._next_frame_at=0.0
+                if kind==QEvent.WinIdChange or self.window.isMinimized():self._stop_cocoa_link()
                 if not self.window.isMinimized():self.schedule()
                 elif self.trace is not None:self.trace.end_phase()
             elif kind == QEvent.Hide:
                 self.pending = False;self._cancel_stall_timer();self._cancel_cadence_timer()
+                self._stop_cocoa_link()
                 self._next_frame_at=0.0
                 if self.trace is not None:self.trace.end_phase()
         elif watched is self.handle and kind == QEvent.Expose:
             self.pending=False;self._cancel_stall_timer();self._cancel_cadence_timer()
             self._last_dispatch=0.0;self._next_frame_at=0.0
             if self.handle.isExposed() and not self.window.isMinimized():self.schedule()
-            elif self.trace is not None:self.trace.end_phase()
+            else:
+                self._stop_cocoa_link()
+                if self.trace is not None:self.trace.end_phase()
         elif watched is self.handle and kind == QEvent.UpdateRequest:
-            self.pending = False;self._cancel_stall_timer()
+            self.pending = False
+            if self._cocoa_link is None:self._cancel_stall_timer()
             if self.display_period():
                 # Every animated widget update also produces an UpdateRequest.
                 # Dispatching here would recreate the ~200 Hz feedback loop
@@ -356,12 +492,7 @@ class WindowFrames(QObject):
             if not self.window.isVisible() or self.window.isMinimized() or not self.handle.isExposed():
                 return False
             now=time.perf_counter()
-            capped=_on_battery or self._reduced_motion
-            if self.trace is not None:self.trace.update_request(self._trace_phase(),capped=capped)
-            if capped and not self.gate.allows(now,True):
-                if self.trace is not None:self.trace.skipped()
-                self.schedule();return False
-            if not capped and self.gate.next_due is not None:self.gate.reset()
+            if self.trace is not None:self.trace.update_request(self._trace_phase())
             if self.trace is not None:self.trace.dispatched()
             self._last_dispatch=now
             self._dispatch_pulses()
@@ -372,7 +503,7 @@ class WindowFrames(QObject):
 class FramePulse(QObject):
     timeout = Signal()
 
-    def __init__(self, parent):
+    def __init__(self,parent,*,follow_refresh_rate=False,defer_paint=False):
         super().__init__(parent)
         widget = parent
         while widget is not None and not isinstance(widget, QWidget):
@@ -380,6 +511,7 @@ class FramePulse(QObject):
         if widget is None:
             raise ValueError('A display animation must belong to a QWidget window.')
         self.widget = widget
+        self.defer_paint = defer_paint
         self.clock = None
         self.active = False
 
@@ -417,11 +549,12 @@ class DisplayAnimation(QObject):
     Running=State.Running
     Paused=State.Paused
 
-    def __init__(self,parent):
+    def __init__(self,parent,*,defer_paint=False):
         super().__init__(parent)
         self._values=QVariantAnimation(self)
         self._values.valueChanged.connect(self.valueChanged.emit)
-        self._frames=FramePulse(self);self._frames.timeout.connect(self._advance)
+        self._frames=FramePulse(self,follow_refresh_rate=True,defer_paint=defer_paint)
+        self._frames.timeout.connect(self._advance)
         # Native paint requests may pause while a window is occluded. A finite
         # transition still owns a completion deadline, independent of painting;
         # this is one endpoint event, never a per-frame polling timer.

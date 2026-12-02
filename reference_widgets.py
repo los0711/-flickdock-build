@@ -15,7 +15,7 @@ from PySide6.QtCore import QObject, QEvent, QPoint, QPointF, QRect, QRectF, QSiz
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QIcon, QPalette, QImage, QPainter, QPainterPath, QPen, QPixmap, QTextDocument, QTextOption, QTransform
 from PySide6.QtWidgets import (QLabel, QPushButton, QWidget, QFrame, QHBoxLayout,
     QVBoxLayout, QScrollArea, QLineEdit, QProgressBar, QButtonGroup, QSizePolicy, QGridLayout,
-    QStackedWidget, QPlainTextEdit, QTextEdit, QCheckBox, QApplication, QDialog, QRubberBand)
+    QStackedWidget, QTextEdit, QCheckBox, QApplication, QDialog, QRubberBand)
 
 import ui_theme
 from native_ui_common import SEGMENT_INSET_PX
@@ -184,10 +184,46 @@ class RoundedBadge(QLabel):
         super().paintEvent(event)
 
 
-class RoundedPreviewText(QPlainTextEdit):
+class PixelScrollTextEdit(QTextEdit):
+    """Plain-text editing with native scrollbar positions in pixels."""
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.setAcceptRichText(False)
+        self._viewport_fill=None
+        self.verticalScrollBar().setSingleStep(self.fontMetrics().lineSpacing())
+
+    def changeEvent(self,event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange,QEvent.StyleChange):
+            self.verticalScrollBar().setSingleStep(self.fontMetrics().lineSpacing())
+
+    def set_viewport_fill(self,fill):
+        if fill!=self._viewport_fill:
+            self._viewport_fill=fill
+            self.viewport().setAttribute(Qt.WA_OpaquePaintEvent,fill is not None)
+            self.viewport().update()
+
+    def paint_viewport_background(self,event):
+        if self._viewport_fill is not None:
+            painter=QPainter(self.viewport())
+            painter.fillRect(event.rect(),self._viewport_fill)
+            painter.end()
+
+    def paintEvent(self,event):
+        self.paint_viewport_background(event)
+        super().paintEvent(event)
+
+
+class RoundedPreviewText(PixelScrollTextEdit):
     def __init__(self,parent=None):
         super().__init__(parent)
         self.setVerticalScrollBar(RoundedScrollBar(Qt.Vertical,self,thumb_color=lambda:palette()['input_border']))
+        self.set_viewport_fill(ink(palette()['card']))
+
+    def changeEvent(self,event):
+        super().changeEvent(event)
+        if hasattr(self,'_viewport_fill') and event.type() in (QEvent.PaletteChange,QEvent.StyleChange):
+            self.set_viewport_fill(ink(palette()['card']))
 
     def event(self,event):
         if event.type()==QEvent.Paint:
@@ -259,7 +295,9 @@ class IconTextButton(QPushButton):
             if enabled and self.property('keyboardFocus'):
                 paint_rounded_surface(painter,QRectF(self.rect()).adjusted(1,1,-1,-1),radius,QColor(Qt.transparent),ink(c['ring']))
             return
-        if name=='previewIconActions':
+        if self.property('videoSourceAction'):
+            fill=c['control_pressed' if down else 'control_hover' if hover else 'control']
+        elif name=='previewIconActions':
             if not enabled:fill='transparent'
             elif variant=='danger':fill='rgba(255,69,58,58)' if down else 'rgba(255,69,58,30)' if hover else 'transparent'
             else:fill=(c['control_pressed'] if theme=='dark' else '#cdcdcf') if down else (c['control_hover'] if theme=='dark' else '#dddddf') if hover else 'transparent'
@@ -271,7 +309,8 @@ class IconTextButton(QPushButton):
                 fill=('#d4d4d7' if down else '#e1e1e3' if hover else '#eeeeef') if enabled else c['control']
         elif isinstance(parent,SelectionSurface):
             if parent._selection_vertical and parent._selection_color_role=='rail_active':
-                fill=(c['rail_item_hover'] if (hover or down) else 'transparent') if enabled and not self.isChecked() else 'transparent'
+                moving_scope=self in parent._selection_buttons and parent.selection_is_moving()
+                fill=c['rail_item_hover'] if (hover or down) and not self.isChecked() and not moving_scope else 'transparent'
             else:
                 fill=(c['control_pressed'] if down else c['control_hover'] if hover else 'transparent') if enabled and not self.isChecked() else 'transparent'
         elif not enabled:
@@ -422,7 +461,7 @@ class HoldRemoveButton(IconTextButton):
         self._hold_timer=QTimer(self);self._hold_timer.setSingleShot(True);self._hold_timer.setTimerType(Qt.PreciseTimer)
         self._hold_timer.timeout.connect(self._complete_hold)
         from display_frames import FramePulse
-        self._hold_frames=FramePulse(self);self._hold_frames.timeout.connect(self.update)
+        self._hold_frames=FramePulse(self,follow_refresh_rate=True);self._hold_frames.timeout.connect(self.update)
 
     def _begin_hold(self):
         if self._hold_started is not None or not self.isEnabled():return
@@ -678,7 +717,11 @@ class ToolbarButton(FeedbackButton):
         c=palette();v=self.spring.values
         center=QRectF(self.rect()).center()
         p.translate(center);p.scale(v['scale']*self._presentation_scale[0],v['scale']*self._presentation_scale[1]);p.translate(-center)
-        if self.property('controlFrame'):
+        accent_active=self.property('accentWhenActive') and self.isEnabled() and (self.isDown() or self.isChecked())
+        if accent_active:
+            fill=c['action_pressed'] if self.isDown() else c['action']
+            paint_rounded_surface(p,QRectF(self.rect()).adjusted(1,1,-1,-1),RADIUS_CONTROL_PX,ink(fill))
+        elif self.property('controlFrame'):
             fill=c['control']
             if self.isEnabled():
                 if self.isDown() or v['down']>.1:fill=c['control_pressed']
@@ -691,7 +734,8 @@ class ToolbarButton(FeedbackButton):
             paint_rounded_surface(p,QRectF(self.rect()).adjusted(1,1,-1,-1),RADIUS_CONTROL_PX,fill)
         if not self.isEnabled():p.setOpacity(float(self.property('disabledOpacity') or .4))
         name={'pin-filled':'pin','check':'check'}.get(self.glyph,self.glyph)
-        tint=self._glyph_tint or (c['action'] if self.isChecked() and name=='pin' else c['blue'] if self.isChecked() else c['secondary'])
+        tint=(c['on_action'] if accent_active else self._glyph_tint or
+              (c['action'] if self.isChecked() and name=='pin' else c['blue'] if self.isChecked() else c['secondary']))
         if self.property('shelfPin') and name=='star-filled':name,tint=_shelf_pin_glyph(c)
         p.save();p.setOpacity(p.opacity()*getattr(self,'_entry_alpha',1.));p.translate(getattr(self,'_entry_dx',0.),0.)
         if self.property('subtle'):p.setOpacity(p.opacity()*(.45+.4*v['hover']))
@@ -931,7 +975,7 @@ class MarqueeSelection(QObject):
         super().__init__(view);self.view=view;self.active=False;self.origin=QPoint();self.last=QPoint();self.base=set()
         self.band=QRubberBand(QRubberBand.Rectangle,view.scroll.viewport())
         from display_frames import FramePulse
-        self.timer=FramePulse(self);self.timer.timeout.connect(self._scroll)
+        self.timer=FramePulse(self,follow_refresh_rate=True);self.timer.timeout.connect(self._scroll)
         self._scroll_time=0.;self._scroll_remainder=0.
         view.rows_body.installEventFilter(self)
 
@@ -1658,6 +1702,7 @@ def build_overview(view,preview_type):
     view.pin_error=label('',10,400,'red',view.middle);view.pin_error.setWordWrap(True);view.pin_error.hide();mid.addWidget(view.pin_error)
     view.scroll=QScrollArea(view.middle);view.scroll.setWidgetResizable(True);view.scroll.setFrameShape(QFrame.NoFrame);view.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff);view.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
     view.scroll.setProperty('scrollBackdropRole','card')
+    view.scroll.setProperty('deferWheelPaint',True)
     view.scroll.setProperty('scrollBackdropFromSnapshot',True)
     view.scroll.setVerticalScrollBar(RoundedScrollBar(Qt.Vertical,view.scroll,thumb_color=lambda:'#49494E' if ui_theme.current_theme()=='dark' else '#C8C8C8'))
     css(view.scroll,'QScrollArea{background:transparent;border:0;} QScrollBar:vertical{width:6px;background:transparent;} QScrollBar::handle:vertical{background:transparent;min-height:24px;} QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}')
@@ -1766,9 +1811,8 @@ def build_preview(view,elided_type,image_type,media_type,content_type):
     view.stack=PreviewSurfaceStack(content);view.stack.setMinimumHeight(176);view.stack.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Expanding)
     view.icon=content_type(view,motion=view.shelf.manager.motion)
     view.text=RoundedPreviewText(view);view.text.setReadOnly(True);view.text.setAcceptDrops(False);view.text.viewport().setAcceptDrops(False)
-    view.text.setProperty('scrollEdgeBlur',False)
-    css(view.text,"QPlainTextEdit{background:transparent;color:#F5F5F7;border:0;padding:14px;font:13px 'FlickDock UI';}",
-        "QPlainTextEdit{background:transparent;color:#1D1D1F;border:0;padding:14px;font:13px 'FlickDock UI';}")
+    css(view.text,"QTextEdit{background:transparent;color:#F5F5F7;border:0;padding:14px;font:13px 'FlickDock UI';}",
+        "QTextEdit{background:transparent;color:#1D1D1F;border:0;padding:14px;font:13px 'FlickDock UI';}")
     view.image=image_type(view);view.image.set_loader(view.shelf.image_cache);view.image.source_ready.connect(view._image_source_ready)
     view.media=media_type(view,motion=view.shelf.manager.motion);view.media.frame_ready.connect(view._poster_ready);view.media.playing_changed.connect(view._playing_changed)
     view.empty_preview=QWidget(view.stack)

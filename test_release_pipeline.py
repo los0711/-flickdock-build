@@ -53,6 +53,8 @@ class ReleasePipelineTests(unittest.TestCase):
 
     def test_mac_only_updates_the_mac_website_link(self):
         previous={name:{'version':'1.8.38'} for name in pipeline.INDEX_NAMES}
+        previous['latest.json']['installer']={'filename':'FlickDock-Setup-1.8.38.exe'}
+        previous['macos-arm64.json']['installer']={'filename':'FlickDock-1.8.38-macOS-arm64.dmg'}
         fixture='v1.8.38/FlickDock-Setup-1.8.38.exe Windows x64 · 1.8.38 v1.8.38/FlickDock-1.8.38-macOS-arm64.pkg Mac Apple 芯片 · 1.8.38'
         with patch.dict(os.environ,{'FLICKDOCK_RELEASE_TARGET':'mac-arm64'}), \
              patch.object(pipeline,'APP_VERSION','1.8.39'),patch.object(Path,'read_text',return_value=fixture):
@@ -60,9 +62,25 @@ class ReleasePipelineTests(unittest.TestCase):
         self.assertIn('v1.8.38/FlickDock-Setup-1.8.38.exe',html)
         self.assertIn('v1.8.39/FlickDock-1.8.39-macOS-arm64.pkg',html)
 
+    def test_same_version_revision_links_advance_only_on_selected_channels(self):
+        previous={
+            'latest.json':{'version':'1.8.40','installer':{'filename':'FlickDock-Setup-1.8.40-latency.exe'}},
+            'macos-arm64.json':{'version':'1.8.40','installer':{'filename':'FlickDock-1.8.40-macOS-arm64-latency.dmg'}},
+        }
+        win='v1.8.40/FlickDock-Setup-1.8.40-latency.exe Windows x64 · 1.8.40'
+        mac='v1.8.40/FlickDock-1.8.40-macOS-arm64-latency.pkg Mac Apple 芯片 · 1.8.40'
+        with patch.dict(os.environ,{'FLICKDOCK_RELEASE_TARGET':'mac-arm64'}),patch.object(pipeline,'APP_VERSION','1.8.41'):
+            with patch.object(Path,'read_text',return_value=win+' '+mac):
+                self.assertEqual(pipeline._next_html(previous),win+' v1.8.41/FlickDock-1.8.41-macOS-arm64.pkg Mac Apple 芯片 · 1.8.41')
+            with patch.object(Path,'read_text',return_value=win+' '+mac.replace('-latency.pkg','.pkg')):
+                with self.assertRaisesRegex(ValueError,'website release link'):
+                    pipeline._next_html(previous)
+
     def test_windows_only_uses_the_existing_mac_version_and_writes_only_the_windows_index(self):
         previous={name:{'version':'1.8.39'} for name in pipeline.INDEX_NAMES}
         previous['latest.json']['version']='1.8.38'
+        previous['latest.json']['installer']={'filename':'FlickDock-Setup-1.8.38.exe'}
+        previous['macos-arm64.json']['installer']={'filename':'FlickDock-1.8.39-macOS-arm64.dmg'}
         env={'FLICKDOCK_RELEASE_TARGET':'windows-x64','FLICKDOCK_RELEASE_NOTES':'优化体验'}
         fixture='v1.8.38/FlickDock-Setup-1.8.38.exe Windows x64 · 1.8.38 v1.8.39/FlickDock-1.8.39-macOS-arm64.pkg Mac Apple 芯片 · 1.8.39'
         with patch.dict(os.environ,env,clear=True), patch.object(pipeline,'context',return_value='a'*40), \

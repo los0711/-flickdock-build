@@ -20,8 +20,6 @@ from shiboken6 import isValid
 
 FRAME_BATCH_SIZE = 60
 DEFAULT_REFRESH_HZ = 60.0
-MIN_REFRESH_HZ = 24.0
-MAX_REFRESH_HZ = 360.0
 DROP_INTERVAL_MULTIPLIER = 1.5
 WRITER_QUEUE_LIMIT = 64
 
@@ -30,14 +28,15 @@ def normalize_refresh_rate(value):
     """Return the actual screen rate, or None when Qt cannot report it."""
     try:rate=float(value)
     except (TypeError,ValueError):return None
-    return rate if math.isfinite(rate) and MIN_REFRESH_HZ<=rate<=MAX_REFRESH_HZ else None
+    return rate if math.isfinite(rate) and rate>0 else None
 
 
 def _distribution(values):
-    if not values:return {'p50':None,'p95':None,'max':None}
+    if not values:return {'p50':None,'p95':None,'p99':None,'max':None}
     ordered=sorted(values)
     return {'p50':round(statistics.median(ordered),3),
             'p95':round(ordered[max(0,math.ceil(len(ordered)*.95)-1)],3),
+            'p99':round(ordered[max(0,math.ceil(len(ordered)*.99)-1)],3),
             'max':round(ordered[-1],3)}
 
 
@@ -103,6 +102,8 @@ class FrameTrace:
         self.screen_name='';self.refresh_hz=None;self.screen_changed_at=None
         self.phase='other';self._last_update=None;self._frames=0;self._dispatched=0;self._capped=False
         self._intervals=[];self._paint=[];self._frame_paint=[]
+        self._dispatch_costs=[];self._active_peak=0;self._cadence_delays=[]
+        self._sample_time=time.perf_counter();self._cpu_time=time.process_time()
         self._closed=False
         from native_ui_common import screen_for_widget
         self.set_screen(screen_for_widget(window))
@@ -122,11 +123,11 @@ class FrameTrace:
         if screen is self._screen:
             self._read_screen();return
         self.flush()
-        if self._screen is not None and isValid(self._screen):
+        if self._screen is not None and isValid(self._screen) and hasattr(self._screen,'refreshRateChanged'):
             self._screen.refreshRateChanged.disconnect(self._screen_rate_changed)
         self._screen=screen
         self.screen_changed_at=datetime.now(timezone.utc).isoformat(timespec='milliseconds')
-        if screen is not None:screen.refreshRateChanged.connect(self._screen_rate_changed)
+        if screen is not None and hasattr(screen,'refreshRateChanged'):screen.refreshRateChanged.connect(self._screen_rate_changed)
         self._last_update=None
         self._read_screen()
 
@@ -165,6 +166,14 @@ class FrameTrace:
     def skipped(self):
         if not self._closed and self._frames>=FRAME_BATCH_SIZE:self.flush(keep_last=True)
 
+    def dispatch_cost(self,elapsed_ms,active_count):
+        if self._closed:return
+        self._dispatch_costs.append(elapsed_ms)
+        self._active_peak=max(self._active_peak,active_count)
+
+    def cadence_delay(self,elapsed_ms):
+        if not self._closed:self._cadence_delays.append(elapsed_ms)
+
     def paint(self,kind,elapsed_ms):
         if self._closed:return
         target=self._paint if kind=='snapshot' else self._frame_paint
@@ -188,11 +197,17 @@ class FrameTrace:
         # the measured paint cost leaves ample room for the faster display.
         platform=QGuiApplication.platformName()
         cap=_inferred_cap(self.refresh_hz,intervals,measured_paint,len(self._intervals),platform)
+        now,cpu=time.perf_counter(),time.process_time()
+        cpu_percent=100*(cpu-self._cpu_time)/max(.0001,now-self._sample_time)
+        self._sample_time,self._cpu_time=now,cpu
         record=dict(timestamp=datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
                     phase=self.phase,frames=self._frames,paint_ms=measured_paint,
                     snapshot_paint_ms=paints,paint_frame_ms=frame_paints,update_interval_ms=intervals,
                     fps=round(1000/mean,2) if mean and mean>0 else None,
                     dispatched_frames=self._dispatched,
+                    animation_dispatch_ms=_distribution(self._dispatch_costs),peak_active_animations=self._active_peak,
+                    cadence_delay_ms=_distribution(self._cadence_delays),process_cpu_percent=round(cpu_percent,2),
+                    presented_fps=None,paint_calls=len(self._frame_paint),
                     dispatch_fps=round((self._dispatched/self._frames)*1000/mean,2) if self._frames and mean and mean>0 else None,
                     dispatch_cap_hz=60 if self._capped else None,
                     dpr=window.devicePixelRatioF(),window_size=[window.width(),window.height()],
@@ -207,6 +222,7 @@ class FrameTrace:
                     diagnostic_records_dropped=getattr(self._writer,'dropped',0))
         self._writer.submit(record)
         self._frames=0;self._dispatched=0;self._intervals.clear();self._paint.clear();self._frame_paint.clear()
+        self._dispatch_costs.clear();self._active_peak=0;self._cadence_delays.clear()
         if not keep_last:self._last_update=None
         return record
 
@@ -215,7 +231,7 @@ class FrameTrace:
         self.flush();self._closed=True
         if self._handle is not None and isValid(self._handle):
             self._handle.screenChanged.disconnect(self.set_screen)
-        if self._screen is not None and isValid(self._screen):
+        if self._screen is not None and isValid(self._screen) and hasattr(self._screen,'refreshRateChanged'):
             self._screen.refreshRateChanged.disconnect(self._screen_rate_changed)
         self._handle=None;self._screen=None;self._writer.close()
 

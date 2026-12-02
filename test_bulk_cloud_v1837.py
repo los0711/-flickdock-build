@@ -180,6 +180,31 @@ class BatchCloudTests(unittest.TestCase):
             self.assertIsNone(strip.paint_fraction);self.assertFalse(self.popup.strip_rows[0][2].isVisible())
         self.manager.motion=False
 
+    def test_progress_ticks_keep_filtered_order_and_skip_full_shelf_scans(self):
+        a,b,_=self.refs
+        self.popup.set_category('uploading')
+        state=dict(phase='uploading',received=10,total=100)
+        self.shelf.content.transfers[a]=state
+        self.shelf.transfers_updated()
+        self.assertEqual(self.popup._build_refs,[a])
+        with patch.object(self.shelf,'display_refs',side_effect=AssertionError('scanned file list')):
+            state['received']=45
+            self.shelf._flush_transfer_progress()
+            self.assertEqual(self.popup.strip_rows[0][2].text(),'45%')
+        del self.shelf.content.transfers[a]
+        self.shelf.content.transfers[b]=dict(state)
+        self.shelf.transfers_updated()
+        self.assertEqual(self.popup._build_refs,[b])
+        self.assertEqual(list(self.popup._strip_refs),[b])
+
+    def test_group_button_refresh_checks_each_ref_once_and_stops_when_both_are_ready(self):
+        preview=self.select_all()
+        with patch.object(self.sync,'sync_status_for_ref',side_effect=self.status.get) as lookup:
+            preview.update_action_states()
+        self.assertEqual([c.args[0] for c in lookup.call_args_list],self.refs[:2])
+        self.assertTrue(preview.group_cloud_upload.isEnabled())
+        self.assertTrue(preview.group_cloud_remove.isEnabled())
+
     def test_split_arrow_toggles_and_device_colours_match_availability(self):
         self.manager.account=SimpleNamespace(signed_in=True,device_id='self',api=SimpleNamespace(token='token'))
         peers=[dict(id='one',name='在线设备',online=True,account_device=True,account_device_id='one'),

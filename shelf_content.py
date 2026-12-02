@@ -21,6 +21,11 @@ from flickdock_icons import document_pixmap, file_pixmap
 
 TEXT_PREFIX = "flickdock:text:"
 _CAPTURED_TEXT_NAME = re.compile(r"^拖入的文字(?: \(\d+\))?\.txt$", re.IGNORECASE)
+_TITLE_START = re.compile(r"\S")
+_LINE_BREAK_CHARS = r"\n\r\v\f\x1c-\x1e\x85\u2028\u2029"
+_LINE_BREAK = re.compile(f"[{_LINE_BREAK_CHARS}]")
+_TITLE_TAIL = re.compile(rf"[\S{_LINE_BREAK_CHARS}]")
+_TEXT_TITLE_LENGTH = 100
 
 
 def _format_shelf_timestamp(stamp, compact=False):
@@ -112,11 +117,17 @@ class ContentRepository:
             return title.strip().splitlines()[0][:160]
         if self.is_text(ref):
             content = self.texts.get(ref, "")
-            lines = [line.strip() for line in content.splitlines() if line.strip()]
-            first = lines[0] if lines else "文字片段"
-            # The underlying content is never truncated. Only the list label
-            # needs a sensible size before the UI applies its pixel elision.
-            return first[:100] + ("…" if len(first) > 100 else "")
+            start = _TITLE_START.search(content)
+            if start is None:return "文字片段"
+            begin=start.start()
+            limit=begin+_TEXT_TITLE_LENGTH
+            end=_LINE_BREAK.search(content,begin,limit)
+            if end:return content[begin:end.start()].rstrip()
+            title=content[begin:limit]
+            # Only the next non-space character or line break decides whether
+            # the title needs an ellipsis, even for single-line pasted JSON.
+            tail=_TITLE_TAIL.search(content,limit)
+            return title+"…" if tail and not tail.group().isspace() else title.rstrip()
         return Path(ref).name or str(ref)
 
     def text(self, ref: str) -> str | None:
@@ -191,7 +202,9 @@ class ContentRepository:
         return 'files'
 
     def export_metadata(self, refs=None):
-        return {ref: dict(data) for ref, data in self.metadata.items() if refs is None or ref in refs}
+        retained = None if refs is None else set(refs)
+        return {ref: dict(data) for ref, data in self.metadata.items()
+                if retained is None or ref in retained}
 
     def mime_for(self, refs: list[str]) -> QMimeData:
         mime = QMimeData()

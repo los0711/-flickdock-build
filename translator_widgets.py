@@ -12,12 +12,12 @@ from PySide6.QtCore import QEasingCurve, QEvent, QObject, QPoint, QPointF, QRect
 from PySide6.QtGui import QColor, QFontMetrics, QFontMetricsF, QIcon, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegion, QTextCharFormat, QTextLayout, QTextLine, QTextOption
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QToolButton, QAbstractButton, QApplication, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit, QStyledItemDelegate, QStyle, QVBoxLayout, QWidget)
+                               QListWidget, QListWidgetItem, QPlainTextEdit, QStyledItemDelegate, QStyle, QVBoxLayout, QWidget)
 
 from native_ui_common import (RADIUS_PANEL_PX, PopupChevronMotion, RoundedScrollBar, RoundedSurfaceFrame, colors, icon, paint_rounded_surface,
                               qss_color, reduced_motion, reference_font, rounded_popup, screen_for_widget, set_ui_weight)
 from display_frames import DisplayAnimation, FramePulse
-from reference_widgets import IconTextButton, ToolbarButton, button, css, label
+from reference_widgets import IconTextButton, PixelScrollTextEdit, RoundedSearchEdit, ToolbarButton, button, css, label, refresh_tree
 from surface_morph import paint_surface_shadow
 from translation_languages import TARGETS
 from flickdock_motion import Spring
@@ -51,7 +51,7 @@ class ThinkingText(QLabel):
         self._ease_out=exit_curve()
         self._wave=QEasingCurve(QEasingCurve.BezierSpline)
         self._wave.addCubicBezierSegment(QPointF(.42,0),QPointF(.58,1),QPointF(1,1))
-        self._frames=FramePulse(self)
+        self._frames=FramePulse(self,follow_refresh_rate=True)
         self._frames.timeout.connect(self._frame)
         self.hide()
 
@@ -153,7 +153,7 @@ class ThinkingText(QLabel):
         painter.end()
 
 
-class StreamingResultEditor(QPlainTextEdit):
+class StreamingResultEditor(PixelScrollTextEdit):
     """Reveal the complete native document without editing it on paint frames."""
 
     WORD_INTERVAL=.07
@@ -165,11 +165,13 @@ class StreamingResultEditor(QPlainTextEdit):
 
     def __init__(self,parent):
         super().__init__(parent)
-        self._reveal=FramePulse(self);self._reveal.timeout.connect(self._reveal_frame)
+        self._reveal=FramePulse(self,follow_refresh_rate=True);self._reveal.timeout.connect(self._reveal_frame)
         self._words=[]
         self._started_at=0.
         self._delay=self.WORD_INTERVAL
         self.textChanged.connect(self.finish_reveal)
+        self.set_viewport_fill(qss_color(colors(ui_theme.current_theme())['card']))
+        self.setProperty('scrollBackdropRole','card')
 
     def start_reveal(self,value):
         self.finish_reveal()
@@ -250,14 +252,17 @@ class StreamingResultEditor(QPlainTextEdit):
     def paintEvent(self,event):
         if not self._words:
             super().paintEvent(event);return
+        self.paint_viewport_background(event)
         painter=QPainter(self.viewport())
         painter.setPen(self.palette().color(QPalette.Text))
         painter.setClipRegion(event.region())
         clip=QRectF(event.rect())
         elapsed=time.perf_counter()-self._started_at
-        block=self.firstVisibleBlock()
+        viewport_offset=QPointF(-self.horizontalScrollBar().value(),-self.verticalScrollBar().value())
+        document_layout=self.document().documentLayout()
+        block=self.cursorForPosition(QPoint(0,max(0,event.rect().top()-6))).block()
         while block.isValid():
-            rect=self.blockBoundingGeometry(block).translated(self.contentOffset())
+            rect=document_layout.blockBoundingRect(block).translated(viewport_offset)
             if rect.top()>clip.bottom()+6:break
             if block.isVisible() and rect.bottom()+6>=clip.top():
                 self._draw_reveal_block(painter,block,rect.topLeft(),elapsed)
@@ -538,7 +543,6 @@ def translator_action(text,glyph,parent,*,variant='secondary',padding=7):
 
 def picker_list(parent):
     view=QListWidget(parent)
-    view.setProperty('scrollEdgeBlur',False)
     view.setProperty('scrollBackdropRole','popup_surface')
     view.setFrameShape(QFrame.NoFrame)
     view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -558,10 +562,17 @@ def picker_list(parent):
 
 
 class TranslatorSurface(RoundedSurfaceFrame):
-    def __init__(self,parent=None,*,role='card',radius=12,border=True):
+    def __init__(self,parent=None,*,role='card',radius=12,border=True,fill_opacity=1.):
         super().__init__(parent,content_inset=0);self.role=role;self.radius=radius;self.border=border
+        self.fill_opacity=fill_opacity
     def surface_style(self):
-        c=colors(ui_theme.current_theme());return c[self.role],c['border'] if self.border else None,self.radius
+        palette = colors(ui_theme.current_theme())
+        outline = 'glass_border' if self.role == 'window_backdrop' else 'border'
+        fill=palette[self.role]
+        if self.fill_opacity!=1.:
+            fill=qss_color(fill)
+            fill.setAlphaF(fill.alphaF()*self.fill_opacity)
+        return fill, palette[outline] if self.border else None, self.radius
 
 
 class TranslatorSplitAction(TranslatorSurface):
@@ -590,7 +601,7 @@ class PolishPane(TranslatorSurface):
         super().__init__(parent,role='card',radius=RADIUS_PANEL_PX)
         self._active=False;self._started_at=0.
         self._rim=QRegion()
-        self._frames=FramePulse(self);self._frames.timeout.connect(self._tick)
+        self._frames=FramePulse(self,follow_refresh_rate=True);self._frames.timeout.connect(self._tick)
 
     def resizeEvent(self,event):
         super().resizeEvent(event)
@@ -766,25 +777,53 @@ class TranslatorPopup(QFrame):
         self.surface=TranslatorSurface(self,role='popup_surface',radius=RADIUS_PANEL_PX);outer.addWidget(self.surface)
         self.body=QVBoxLayout(self.surface);self.body.setContentsMargins(12,12,12,12);self.body.setSpacing(10)
         self._anchor=None
+        self._anchor_screen_rect=None
+        self._passive_host=None
+        self._passive_frame=QRect()
     def paintEvent(self,event):
         p=QPainter(self);p.setCompositionMode(QPainter.CompositionMode_Source);p.fillRect(self.rect(),Qt.transparent);p.setCompositionMode(QPainter.CompositionMode_SourceOver)
         paint_surface_shadow(p,QRectF(self.surface.geometry()),self._shadow,12,QPoint(0,1),QColor(0,0,0,32),radius=RADIUS_PANEL_PX);p.end()
     def hideEvent(self,event):
+        if self._passive_host is not None:self._passive_host.hide()
         QApplication.instance().removeEventFilter(self)
         self.closed_at=time.monotonic();super().hideEvent(event)
 
     def eventFilter(self,watched,event):
         if self.isVisible() and event.type()==QEvent.MouseButtonPress and self._anchor is not None:
             anchor=self._anchor()
-            if anchor is not None and isValid(anchor) and anchor.isVisible() and anchor.rect().contains(anchor.mapFromGlobal(event.globalPosition().toPoint())):
-                self.setAttribute(Qt.WA_NoMouseReplay,True);self.hide();return True
+            if anchor is not None and isValid(anchor) and anchor.isVisible():
+                position=event.globalPosition().toPoint()
+                hit=self._anchor_screen_rect.contains(position) if self._anchor_screen_rect is not None else anchor.rect().contains(anchor.mapFromGlobal(position))
+                if hit:self.setAttribute(Qt.WA_NoMouseReplay,True);self.hide();return True
+                if self._passive_host is not None and not self._passive_frame.contains(position):
+                    self.hide()
         return False
 
-    def popup_below(self,anchor):
+    def popup_below(self,anchor,*,position=None,passive_parent=None,anchor_rect=None,inline_motion=False):
         self._dropdown_anchor=anchor
+        self._anchor_screen_rect=anchor_rect
         self._anchor=weakref.ref(anchor);QApplication.instance().installEventFilter(self)
         self.setAttribute(Qt.WA_NoMouseReplay,True)
-        self.adjustSize();point=anchor.mapToGlobal(QPoint(0,anchor.height()+4))-QPoint(8,0)
+        self.adjustSize()
+        if position is not None:
+            if inline_motion or passive_parent is not None:
+                anchor_top=anchor_rect.top() if anchor_rect is not None else anchor.mapToGlobal(QPoint()).y()
+                self._dropdown_motion.use_inline_host(upward=position.y()+self.height()<=anchor_top)
+            if passive_parent is not None:
+                from platform_native import CocoaNonActivatingHost
+                if self._passive_host is None:
+                    self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+                    self._passive_host=CocoaNonActivatingHost(self,keyboard=True)
+                self._passive_frame=QRect(position,self.size())
+                self._passive_host.place(self._passive_frame)
+                self.show()
+                self._passive_host.show(above=passive_parent,keyboard=True)
+                self._passive_host.on_external_click(self.hide)
+            else:
+                self.move(position)
+                self.show();self.raise_()
+            return
+        point=anchor.mapToGlobal(QPoint(0,anchor.height()+4))-QPoint(8,0)
         screen=screen_for_widget(anchor)
         if screen:
             area=screen.availableGeometry();point.setX(max(area.left(),min(point.x(),area.right()-self.width()+1)))
@@ -891,13 +930,40 @@ class LanguageOptionDelegate(QStyledItemDelegate):
                 painter,star.adjusted(7,7,-7,-7).toAlignedRect())
 
 
+class LanguageSearchEdit(RoundedSearchEdit):
+    def __init__(self,parent):
+        super().__init__(parent)
+        self.setFixedHeight(36)
+        self.setPlaceholderText('搜索语言名称或代码')
+        self.setAccessibleName('搜索语言')
+        self.setClearButtonEnabled(True)
+        css(self,*[
+            f"QLineEdit{{background:transparent;color:{colors(theme)['text']};border:0;"
+            "padding:0 10px 0 34px;font:12px 'FlickDock UI';}"
+            f"QLineEdit:disabled{{color:{colors(theme)['muted']};}}"
+            for theme in ('dark','light')
+        ])
+
+    def paintEvent(self,event):
+        super().paintEvent(event)
+        painter=QPainter(self)
+        c=colors(ui_theme.current_theme())
+        icon('search',c['secondary' if self.isEnabled() else 'muted']).paint(
+            painter,11,(self.height()-15)//2,15,15)
+        painter.end()
+
+
 class LanguagePopup(TranslatorPopup):
     selected=Signal(str)
     def __init__(self,store,parent=None,*,side='target'):
         super().__init__(parent,width=280);self.store=store;self.current='';self.allow_auto=True
+        # Reveal the complete surface together so opacity doesn't accumulate
+        # along the edges of individually composited language rows.
+        self.setProperty('flickdockDropdownRowsTogether',True)
         self.side=side
         self._list_key=None;self._favorites=set();self._hovered=None;self._pressed=None
-        self.search=QLineEdit(self.surface);self.search.setPlaceholderText('搜索语言名称或代码');self.search.setClearButtonEnabled(True);self.search.setToolTip('搜索语言');self.body.addWidget(self.search)
+        self.search=LanguageSearchEdit(self.surface)
+        self.body.addWidget(self.search)
         self.list=picker_list(self.surface);self.list.setFixedHeight(290)
         from dropdown_motion import StretchHighlight
         self._highlight=StretchHighlight(self.list.viewport())
@@ -910,6 +976,7 @@ class LanguagePopup(TranslatorPopup):
         if clear is not None:clear.setToolTip('清除搜索')
         self.search.textChanged.connect(self.refresh);self.list.itemActivated.connect(self._activate)
     def configure(self,current,*,allow_auto=True):
+        refresh_tree(self.search)
         self.current=current;self.allow_auto=allow_auto
         self._hovered=self._pressed=None
         self._highlight.move(QRectF())

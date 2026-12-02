@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QWidget
 
 from app_settings import SettingsDialog, SettingsStore, SettingsToggleSwitch
@@ -78,9 +79,18 @@ class NeutralThemeTests(unittest.TestCase):
                     dialog.theme_combo.setCurrentIndex(dialog.theme_combo.findData(theme))
                     dialog.apply_theme(theme);APP.processEvents()
                     self.assertEqual(dialog.translation_language.dark,theme=='dark')
+                    dialog.select_category('翻译',animate=False);APP.processEvents()
+                    anchor=dialog.translation_language
+                    viewport=dialog.scroll.viewport()
+                    self.assertTrue(viewport.rect().contains(anchor.mapTo(viewport,anchor.rect().center())))
                     dialog.translation_language.showPopup();APP.processEvents()
                     popup=dialog.translation_language.view().window();image=popup.grab().toImage()
-                    self.assertEqual(popup._settings_backdrop.fill.lower(),colors(theme)['popup_surface'].lower())
+                    self.assertTrue(popup.isVisible())
+                    self.assertTrue(popup.screen().availableGeometry().intersects(popup.frameGeometry()))
+                    # The center of the top inset is clear of option glyphs
+                    # and the animated selection, so this samples the backing.
+                    self.assertEqual(image.pixelColor(image.width()//2,round(3*image.devicePixelRatioF())),
+                                     QColor(colors(theme)['popup_surface']))
                     self.assertTrue(popup.mask().isEmpty());self.assertEqual(image.pixelColor(0,0).alpha(),0)
                     self.assertGreater(image.pixelColor(image.width()//2,image.height()//2).alpha(),200)
                     dialog.translation_language.hidePopup()

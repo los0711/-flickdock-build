@@ -60,24 +60,41 @@ class SettingsAccountTests(unittest.TestCase):
                           Qt.KeyboardModifier.NoModifier,Qt.ScrollPhase.NoScrollPhase,False)
         QApplication.sendEvent(widget,event);APP.processEvents()
 
-    def test_wheel_scroll_is_interruptible_and_precision_input_stays_direct(self):
+    def test_wheel_scroll_is_interruptible_and_precision_input_keeps_its_distance(self):
         navigation=self.dialog._anchor_navigation;bar=self.dialog.scroll.verticalScrollBar()
+        controller=navigation.wheel_scroll;motion=controller.motion
         bar.setValue(0)
         with patch('settings_navigation.motion_allowed',return_value=True):
             self.wheel(self.dialog.scroll.viewport(),-120)
-            self.assertEqual(navigation.wheel_motion.state(),navigation.wheel_motion.Running)
-            self.assertGreater(navigation.wheel_target,bar.value())
-            navigation.wheel_motion.setCurrentTime(100);middle=bar.value()
+            self.assertEqual(motion.state(),motion.Running)
+            self.assertGreater(controller.target,bar.value())
+            motion.setCurrentTime(100);middle=bar.value()
             self.wheel(self.dialog.scroll.viewport(),120)
-            self.assertLess(navigation.wheel_target,middle)
-            navigation.wheel_motion.setCurrentTime(navigation.wheel_motion.duration())
+            self.assertLess(controller.target,middle)
+            motion.setCurrentTime(motion.duration())
             self.assertLessEqual(bar.value(),middle)
             bar.setValue(60);viewport=self.dialog.scroll.viewport();pos=QPointF(viewport.rect().center())
             event=QWheelEvent(pos,QPointF(viewport.mapToGlobal(pos.toPoint())),QPoint(0,-18),QPoint(),Qt.NoButton,Qt.NoModifier,Qt.ScrollUpdate,False)
             QApplication.sendEvent(viewport,event)
-            self.assertEqual(bar.value(),78);self.assertEqual(navigation.wheel_motion.state(),navigation.wheel_motion.Stopped)
+            if controller.precision.isActive():controller.precision.timeout.emit()
+            self.assertEqual(bar.value(),78);self.assertEqual(motion.state(),motion.Stopped)
             self.wheel(viewport,-120);self.dialog.hide();APP.processEvents()
-            self.assertEqual(navigation.wheel_motion.state(),navigation.wheel_motion.Stopped)
+            self.assertEqual(motion.state(),motion.Stopped)
+
+    def test_scrolling_document_keeps_the_theme_backing_in_light_and_dark(self):
+        from native_ui_common import colors, qss_color
+        body=self.dialog.body
+        self.assertTrue(body.testAttribute(Qt.WA_OpaquePaintEvent))
+        for theme in ('light','dark'):
+            with self.subTest(theme=theme):
+                self.dialog.apply_theme(theme)
+                APP.processEvents()
+                expected=qss_color(colors(theme)['window_backdrop'])
+                self.assertEqual(body.grab().toImage().pixelColor(1,1),expected)
+                bar=self.dialog.scroll.verticalScrollBar()
+                bar.setValue(bar.maximum()//2)
+                APP.processEvents()
+                self.assertEqual(self.dialog.scroll.viewport().grab().toImage().pixelColor(1,1),expected)
     def test_password_confirmation_success_and_private_values(self):
         self.fill_password(confirm='different-new-secret')
         self.click(self.panel.password_change_button)

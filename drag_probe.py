@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from functools import cache
 import sys
 import time
 from typing import Callable
@@ -35,6 +36,15 @@ def _native_windows_enabled() -> bool:
                 and app.platformName().lower() == "windows")
 
 
+@cache
+def _get_gui_thread_info():
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    read = user32.GetGUIThreadInfo
+    read.argtypes = [wintypes.DWORD, ctypes.POINTER(_GuiThreadInfo)]
+    read.restype = wintypes.BOOL
+    return read
+
+
 def native_window_move_active() -> bool:
     """True during a native move/size loop, without treating menus as moves."""
     if sys.platform == 'darwin':
@@ -44,10 +54,7 @@ def native_window_move_active() -> bool:
     info = _GuiThreadInfo()
     info.cbSize = ctypes.sizeof(info)
     try:
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(_GuiThreadInfo)]
-        user32.GetGUIThreadInfo.restype = wintypes.BOOL
-        if user32.GetGUIThreadInfo(0, ctypes.byref(info)):
+        if _get_gui_thread_info()(0, ctypes.byref(info)):
             return bool(info.flags & 0x0002 or info.hwndMoveSize)
     except OSError:
         pass
@@ -105,7 +112,7 @@ class _DropProbe(QWidget):
         if self.gate._accepts(event.mimeData()):
             event.setDropAction(Qt.DropAction.CopyAction)
             event.accept()
-            self.gate._content_entered(self.mapToGlobal(event.position().toPoint()))
+            self.gate._content_entered(self.mapToGlobal(event.position().toPoint()), event.mimeData())
         else:
             event.ignore()
 
@@ -123,6 +130,7 @@ class _DropProbe(QWidget):
         position = self.mapToGlobal(event.position().toPoint())
         handled = False
         if self.gate._accepts(event.mimeData()) and self.gate.on_drop is not None:
+            self.gate._identify_content(event.mimeData())
             self.gate._validated = True
             self.gate._deliver_validation(position, self.gate._epoch)
             handled = bool(self.gate.on_drop(event.mimeData(), position))
@@ -158,15 +166,15 @@ class ContentDragGate:
         self._active = False
         self._validated = False
         self._notified = False
+        self.file_content: bool | None = None
         self._last_arm = -1.0
         self.probe_timeout_ms = max(80, min(2000, int(probe_timeout_ms)))
         self._timeout = QTimer(self.probe)
         self._timeout.setTimerType(Qt.TimerType.PreciseTimer)
         self._timeout.setSingleShot(True)
         self._timeout.timeout.connect(self._finish_probe)
-        self._follow = QTimer(self.probe)
-        self._follow.setTimerType(Qt.TimerType.PreciseTimer)
-        self._follow.setInterval(16)
+        from display_frames import FramePulse
+        self._follow = FramePulse(self.probe)
         self._follow.timeout.connect(self._follow_pointer)
 
     @property
@@ -262,9 +270,15 @@ class ContentDragGate:
     def _accepts(self, mime) -> bool:
         return self._active and not self.is_internal_drag() and is_content_mime(mime)
 
-    def _content_entered(self, position: QPoint):
+    def _identify_content(self, mime):
+        from edge_file_drag import file_urls
+        self.file_content = bool(file_urls(mime))
+
+    def _content_entered(self, position: QPoint, mime=None):
         if not self._active or self._validated:
             return
+        if mime is not None:
+            self._identify_content(mime)
         self._validated = True
         epoch = self._epoch
         # Finish the native DragEnter call before hiding its target. This
@@ -290,6 +304,7 @@ class ContentDragGate:
         self._epoch += 1
         self._validated = False
         self._notified = False
+        self.file_content = None
         self._last_arm = -1.0
         self._finish_probe()
 

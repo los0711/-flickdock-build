@@ -8,6 +8,10 @@ from PySide6.QtGui import QImage,QPixmap,QImageReader
 from PySide6.QtWidgets import QApplication
 from platform_native import native_input_available,copy_activity
 from clipboard_identity import signature,content_keys
+from clipboard_history_native import (explicit_history_copy,history_paste_active,history_paste_echo,image_paste_active,
+    image_paste_change,mac_clipboard_image,mac_history_echo_memory,private_clipboard,
+    mac_clipboard_file_needs_resolving,mac_clipboard_file_path,mac_history_echo,mac_history_echo_candidate,
+    wetype_clipboard_reference)
 from sync_scheduler import SyncScheduler
 from clipboard_inbox import ClipboardInbox
 from virtual_clipboard import describe as describe_virtual,capture as capture_virtual,VirtualClipboardError
@@ -22,6 +26,8 @@ CLIPBOARD_PRIORITY_LEASE_MS=350
 TEXT_COPY_COALESCE_MS=8
 BINARY_COPY_COALESCE_MS=60
 MAC_CLIPBOARD_OBSERVE_MS=50
+HISTORY_PASTE_RECHECK_MS=60
+LOCAL_ONLY_CLIPBOARD_ISSUES=frozenset(('PRIVATE_NATIVE_CLIPBOARD','WETYPE_CLIPBOARD_RELAY'))
 COPY_FORMAT_SETTLE_SECONDS=1.
 REPEAT_COPY_INPUT_MAX_AGE_MS=3000
 COPY_REPLAY_HISTORY_ENTRIES=64
@@ -275,6 +281,8 @@ class ClipboardSync(QObject):
     copy_result=Signal(bool,dict)
     copy_started=Signal()
     copy_observed=Signal(object)
+    cloud_content_received=Signal(object)
+    cloud_files_received=Signal(str,object,object)
     copy_repeated=Signal(object)
     # Keep original image bytes as a shared Python object, rather than copying
     # a potentially 20 MB value through QVariantMap for each status update.
@@ -322,11 +330,18 @@ class ClipboardSync(QObject):
         self._notified_activity=None;self._content_read=None;self._content_read_failed=None
         self._copy_history=[];self._current_content_keys=None
         self._sequence=native_sequence if self._is_native else lambda:None
-        self.enabled=enabled;self._local_observation=False;self.closed=False;self._epoch=0;self._generation=0;self._applying=False
+        self.enabled=enabled;self._local_observation=False;self._local_observers=set();self.closed=False;self._epoch=0;self._generation=0;self._applying=False
         self._native_access=self._native_accessible()
         self._clock_anchor=None;self._local_clock_anchor=(time.monotonic(),round(time.time()*1000))
         self._observed_clock=0;self._local_fence=None;self._local_retry=None
         self._clock_path=Path(base)/'clipboard-clock.json';self._copy_clock=0
+        self._history_file_roots=()
+        self._history_check=None
+        self._history_result=None
+        if self._is_native and sys.platform=='darwin':
+            directories=(Path(base)/'clipboard-history-files',Path(base)/'clipboard-cache')
+            self._history_file_roots=tuple(Path(location.casefold()) for location in dict.fromkeys(
+                location for path in directories for location in (os.path.abspath(path),os.path.realpath(path))))
         try:self._copy_clock=int(json.loads(self._clock_path.read_text(encoding='utf8'))['sequence'])
         except (OSError,ValueError,KeyError,TypeError):pass
         self._identity=self._session_identity()
@@ -413,8 +428,18 @@ class ClipboardSync(QObject):
     def _snapshot(self):
         self._snapshot_available=False
         self._native_format_issue=''
+        if self._is_native and (image_paste_active() or history_paste_active()):
+            # A history card owns the clipboard while it inserts. Reading that
+            # temporary payload would publish it as a fresh copy.
+            self._native_format_issue=('IMAGE_PASTE_IN_PROGRESS' if image_paste_active()
+                                       else 'HISTORY_PASTE_IN_PROGRESS')
+            return None
         if not self._native_accessible():return None
         try:
+            mac_clipboard=self._is_native and sys.platform=='darwin'
+            if mac_clipboard and native_input_available() and private_clipboard(image=True):
+                self._native_format_issue='PRIVATE_MAC_PASTEBOARD'
+                return None
             if self._is_native and sys.platform=='win32' and native_input_available() and not self.clipboard.ownsClipboard():
                 if self._native_reader is not None:
                     self._snapshot_available,value=self._native_reader.read(self._sequence())
@@ -422,14 +447,14 @@ class ClipboardSync(QObject):
                     return value
                 return None
             mime=self.clipboard.mimeData()
-            if mime is None:return None
             self._native_format_issue=''
-            if self._is_native:
+            if self._is_native and mime is not None:
                 # Remote-control apps may add virtual-file descriptors beside
                 # an ordinary local file copy. Use the ready local payload
                 # before asking that app to render a delayed remote stream.
                 from virtual_clipboard import only_remote_placeholders
-                if mime.hasUrls() and any(url.isLocalFile() for url in mime.urls()) and not only_remote_placeholders(mime):
+                urls=mime.urls() if mime.hasUrls() else ()
+                if any(url.isLocalFile() for url in urls) and not only_remote_placeholders(mime):
                     value=_snapshot_mime(mime)
                     if value is None:
                         self._native_format_issue='VIRTUAL_FILE_SINGLE_ONLY';return None
@@ -441,7 +466,19 @@ class ClipboardSync(QObject):
                         self._snapshot_available=True;return self._virtual_value[1]
                     if not self.closed and hasattr(self,'cache') and sequence is not None:self._capture_virtual(descriptor,key)
                     return None
-            value=_snapshot_mime(mime)
+            value=None
+            # Cloud images already have their verified encoded bytes in the
+            # Qt-owned MIME. Reading Cocoa's synthesized TIFF immediately after
+            # publication can crash inside Qt's native image conversion.
+            own_cloud_clipboard=mac_clipboard and mime is not None and mime.hasFormat(SYNC_MARKER)
+            if mac_clipboard and not own_cloud_clipboard and native_input_available():
+                from AppKit import NSPasteboard
+                value=mac_clipboard_image(NSPasteboard.generalPasteboard())
+            if value is None and mime is None:
+                # No native image and no readable Qt MIME means unavailable,
+                # rather than an intentional empty clipboard.
+                return None
+            if value is None:value=_snapshot_mime(mime)
             if value is None and self._is_native and native_format_count():
                 self._native_format_issue='NATIVE_FORMAT_NOT_READY';return None
             self._snapshot_available=True
@@ -456,6 +493,9 @@ class ClipboardSync(QObject):
     def _native_read_ready(self,sequence,value,directory):
         if self.closed:return
         if directory is not None:self._directories.append((directory,time.time()))
+        if image_paste_change(sequence):return
+        if image_paste_active():
+            self.change_debounce.start(35);return
         if self._prepared_receive is not None:self._apply_received()
         baseline,self._native_baseline=self._native_baseline,None
         if baseline is not None:
@@ -476,7 +516,7 @@ class ClipboardSync(QObject):
         from network_diagnostics import record_event
         record_event(self._clock_path.parent,'cloud','clipboard-read',code)
         self._native_format_issue=code
-        if code=='REMOTE_FILE_PLACEHOLDER':
+        if code=='REMOTE_FILE_PLACEHOLDER' or code in LOCAL_ONLY_CLIPBOARD_ISSUES:
             self._observe_control_file(self._sequence());return
         self._set_view(self.view['value'],self.view['phase'],self.view.get('id',''))
         self.change_debounce.start(0 if code=='NATIVE_READ_REPLACED' else NATIVE_READ_RETRY_MAX_MS)
@@ -559,20 +599,28 @@ class ClipboardSync(QObject):
             if sys.platform=='darwin' and self._is_native:self._mac_changed(initial=True);self.mac_poll.start()
         elif not self._local_observation:self.mac_poll.stop()
 
-    def set_local_observation(self,enabled):
-        """Reuse the native observer for translation without enabling cloud sync."""
-        self._local_observation=bool(enabled)
+    def set_local_observation(self,enabled,*,source='translation'):
+        """Share native observations while local tools manage their own settings."""
+        if enabled:self._local_observers.add(source)
+        else:self._local_observers.discard(source)
+        self._local_observation=bool(self._local_observers)
         if self.closed:return
         if sys.platform=='darwin' and self._is_native:
-            if self.enabled or enabled:
+            if self.enabled or self._local_observation:
                 self._mac_changed(initial=True);self.mac_poll.start()
             else:self.mac_poll.stop()
 
     def _schedule_change(self):
         if self._is_native and not self.closed:
             if self._applying:return
+            if history_paste_active():
+                self.change_debounce.start(HISTORY_PASTE_RECHECK_MS)
+                return
             sequence=self._sequence()
-            if sequence is not None and sequence==self._last_sequence:return
+            if image_paste_change(sequence) or (sequence is not None and sequence==self._last_sequence):return
+            if image_paste_active():
+                self.change_debounce.start(35)
+                return
             # Capture input/owner provenance before a delayed reader finishes;
             # mouse movement during that read is not a new Copy action.
             if self._notified_activity is None or self._notified_activity[0]!=sequence:
@@ -739,10 +787,14 @@ class ClipboardSync(QObject):
         if not pending['valid']():
             if not self._active() and 'head' in pending:return
             self._prepared_receive=None;return
+        if self._is_native and (image_paste_active() or history_paste_active()):
+            self.retry.start(150)
+            return
         value=pending['value'];actual=signature(self._snapshot())
-        if self._snapshot_available and actual not in (self._last_local_signature,signature(value)):
+        ignored=self._history_result is not None and self._history_result[:2]==((self._sequence(),self._generation),True)
+        if self._snapshot_available and not ignored and actual not in (self._last_local_signature,signature(value)):
             self._prepared_receive=None;self._schedule_change();return
-        readable=self._snapshot_available or self._native_format_issue=='REMOTE_FILE_PLACEHOLDER'
+        readable=self._snapshot_available or self._native_format_issue in ('REMOTE_FILE_PLACEHOLDER','WETYPE_CLIPBOARD_RELAY')
         reader=self._native_reader
         if not readable and reader is not None and (reader.process is not None or reader.loading):
             # A bounded native read already running is not a failed clipboard
@@ -764,6 +816,10 @@ class ClipboardSync(QObject):
         self._priority_flags(waiting=False,receiving=False)
         self._seen=head['id'];self._applied_version=max(self._applied_version,head_version(head))
         self.inbox.applied(self._inbox_account(),head)
+        if value[0]=='files':
+            self.cloud_files_received.emit(head['id'],tuple(value[1]),pending['directory'])
+        else:
+            self.cloud_content_received.emit(value)
         self._remember_content(value)
         self._observed_clock=max(self._observed_clock,head.get('copied_at',head.get('at',0)))
         known=self._known_cloud_head
@@ -1121,20 +1177,94 @@ class ClipboardSync(QObject):
         if callback and not self.closed and not job.cancelled.is_set():callback(result)
         self._cleanup()
 
+    def _observed_copy(self, value, sequence):
+        if (sequence!=self._sequence()
+                or self._is_native and (image_paste_active() or history_paste_active() or image_paste_change(sequence)
+                                        or not explicit_history_copy(sequence) and history_paste_echo(value))):
+            return
+        if value and value[0]=='text':
+            value=(value[0],dict(value[1],_translation_sequence=sequence))
+        self.copy_observed.emit(value)
+
+    def _suppress_history_paste(self,sequence):
+        """Close out a history card's temporary clipboard replacement."""
+        self._native_format_issue='PRIVATE_MAC_PASTEBOARD'
+        self._observe_control_file(sequence)
+
+    def _check_history_origin(self,value,sequence):
+        """Return whether observation must stop for a pending or private read."""
+        if value is None:return False
+        kind,data=value
+        if self._is_native and kind=='files' and any(wetype_clipboard_reference(ref) for ref in data):
+            self._native_format_issue='WETYPE_CLIPBOARD_RELAY'
+            self._observe_control_file(sequence)
+            return True
+        if not (self._history_file_roots or self._is_native and mac_history_echo_memory()):return False
+        explicit_copy=self._is_native and explicit_history_copy(sequence)
+        key=(sequence,self._generation)
+        if self._history_result is not None and self._history_result[0]==key:
+            if self._history_result[1]:self._suppress_history_paste(sequence)
+            return self._history_result[1]
+        if not mac_history_echo_candidate(value):return False
+        if self._history_check is not None:
+            if self._history_check[0]==key:return True
+            self._history_check[1].cancelled.set()
+
+        def classify(cancel):
+            if mac_history_echo(value,self._history_file_roots,explicit_copy=explicit_copy,cancel=cancel):return True,None
+            if not explicit_copy and history_paste_echo(value):return True,None
+            if value[0]=='files' and any(mac_clipboard_file_needs_resolving(path) for path in value[1]):
+                paths=[mac_clipboard_file_path(path) for path in value[1]]
+                return (False,('files',paths)) if all(paths) else (True,None)
+            return False,None
+
+        def classified(result):
+            if self._history_check is None or self._history_check[0]!=key:return
+            self._history_check=None
+            if key!=(self._sequence(),self._generation):return
+            # An inaccessible origin cannot be published as a new copy.
+            blocked,resolved=result if result is not None else (True,None)
+            self._history_result=(key,blocked,resolved)
+            self.change_debounce.start(0)
+
+        self._history_check=(key,self._work(classify,classified))
+        return True
+
     def _changed(self):
         if self.closed or self._applying:return
+        sequence=self._sequence()
+        if self._is_native:
+            if image_paste_change(sequence):return
+            if image_paste_active() or history_paste_active():
+                # Defer, never drop: the settle window ends and a genuine user
+                # copy made meanwhile is published then.
+                self.change_debounce.start(35 if image_paste_active() else HISTORY_PASTE_RECHECK_MS)
+                return
         if not self._active():
             value=self._snapshot()
+            if self._check_history_origin(value,sequence):return
             if self._snapshot_available:
-                self.copy_observed.emit(value);self._set_view(value,'local');self._last_sequence=self._sequence()
+                self._observed_copy(value,sequence);self._set_view(value,'local');self._last_sequence=sequence
+                self._native_read_retry=(None,0)
+            elif self._is_native and self._local_observation and sys.platform=='darwin' and self._native_format_issue=='NATIVE_FORMAT_NOT_READY':
+                previous,attempts=getattr(self,'_native_read_retry',(None,0))
+                attempts=attempts+1 if previous==sequence else 1
+                self._native_read_retry=(sequence,attempts)
+                if attempts<=5:self.change_debounce.start(100)
             return
-        sequence=self._sequence()
         # Repeated native notifications for one copy must not ask another app
         # to render the same delayed clipboard again or repeat file/image work.
         if sequence is not None and sequence==self._last_sequence:return
-        value=self._snapshot();sig=signature(value)
+        value=self._snapshot()
+        if self._check_history_origin(value,sequence):return
         if not self._snapshot_available:
-            if self._native_format_issue=='REMOTE_FILE_PLACEHOLDER':
+            if self._native_format_issue=='PRIVATE_MAC_PASTEBOARD':
+                self._last_sequence=sequence
+                if self._native_receive_interrupted and self._pending is None and self._local_retry is None:
+                    self._native_receive_interrupted=False
+                    self.request_refresh()
+                return
+            if self._native_format_issue=='REMOTE_FILE_PLACEHOLDER' or self._native_format_issue in LOCAL_ONLY_CLIPBOARD_ISSUES:
                 self._observe_control_file(sequence);return
             previous,attempts=getattr(self,'_native_read_retry',(None,0))
             attempts=min(attempts+1,5) if previous==sequence else 1
@@ -1142,6 +1272,9 @@ class ClipboardSync(QObject):
             self._set_view(self.view['value'],self.view['phase'],self.view.get('id',''))
             self.change_debounce.start(min(NATIVE_READ_RETRY_MAX_MS,NATIVE_READ_RETRY_INITIAL_MS*2**(attempts-1)))
             return
+        if self._history_result is not None and self._history_result[0]==(sequence,self._generation):
+            value=self._history_result[2] or value
+        sig=signature(value)
         if value is None and sequence is not None and sequence!=self._last_sequence:
             # Some native owners announce a new sequence before delayed data
             # is readable. Retry briefly without consuming its copy event.
@@ -1163,7 +1296,7 @@ class ClipboardSync(QObject):
         if (self._is_native and activity is not None and not repeat_intent and keys
                 and any(keys.intersection(row) for row in self._copy_history)):
             self._consume_replay(value,sequence);return
-        if self._is_native and (sig!=self._last_local_signature or repeat_intent):self.copy_observed.emit(value)
+        if self._is_native and (sig!=self._last_local_signature or repeat_intent):self._observed_copy(value,sequence)
         retry_copy=repeat_intent and self.view.get('phase') in ('error','superseded') and not self.view.get('backed_up')
         if sig==self._last_local_signature and not retry_copy and (not repeat_intent or sig==signature(self.view.get('value'))):
             self._last_sequence=sequence
@@ -1197,7 +1330,7 @@ class ClipboardSync(QObject):
         if value is None:self._set_view(None,'local');self._pending=None;return
         self._local_retry=dict(id=str(uuid4()),sequence=None,generation=generation,staged=False,package=None,
                                prepared=False,created_at=time.time(),intent=self._local_fence,value=value,
-                               feedback=self._copy_context(value))
+                               feedback=self._copy_context(value),_explicit_history_copy=explicit_history_copy(sequence))
         self.file_jobs.register(self._local_retry,value)
         self._set_view(value,'uploading',self._local_retry['id'])
         self._prepare_local()
@@ -1291,6 +1424,8 @@ class ClipboardSync(QObject):
         self._local_retry=None;self._pending=pending
         def prepared(result):
             if not self._valid_task(pending):return
+            if isinstance(result,VirtualClipboardError) and result.code=='LOCAL_HISTORY_PASTE':
+                self._unavailable_task(pending);return
             if isinstance(result,VirtualClipboardError) and result.code=='REMOTE_FILE_PLACEHOLDER':
                 self._unavailable_task(pending);return
             if isinstance(result,ClipboardSizeLimit):
@@ -1302,6 +1437,7 @@ class ClipboardSync(QObject):
             if keys is not None and self.view.get('id')==pending['id']:
                 self._current_content_keys=keys;self._remember_keys(keys)
             pending['package']=result;pending['prepared']=True;self.file_jobs.prepared(pending)
+            pending['_file_origin_checked']=True
             self._set_cloud_progress(pending['id'],0,result['size'],'uploading');self._stage(pending)
         value=pending.pop('value');quick=inline_text(value)
         if quick is not None:prepared(quick);return
@@ -1311,6 +1447,13 @@ class ClipboardSync(QObject):
             pending['value']=value;self._local_retry=pending;self._pending=None;self.retry.start();return
         def prepare(cancel):
             try:
+                explicit_copy=pending.get('_explicit_history_copy',False)
+                if value[0]=='files' and any(wetype_clipboard_reference(ref) for ref in value[1]):
+                    return VirtualClipboardError('LOCAL_HISTORY_PASTE')
+                if (self._is_native and (self._history_file_roots or mac_history_echo_memory())
+                        and (mac_history_echo(value,self._history_file_roots,explicit_copy=explicit_copy,cancel=cancel)
+                             or not explicit_copy and history_paste_echo(value))):
+                    return VirtualClipboardError('LOCAL_HISTORY_PASTE')
                 result=package(value,directory,cancel)
                 if result is not None:
                     keys=content_keys(value,read_files=True,cancel=cancel)
@@ -1325,6 +1468,7 @@ class ClipboardSync(QObject):
 
     def _stage(self,pending):
         if not self._valid_task(pending):return
+        if not self._verified_file_origin(pending):return
         if not self.scheduler.connected:self._retry_on_reconnect=True;self.schedule.request();return
         if time.time()-pending['created_at']>=86400:self._clear_task(pending);self.refresh();return
         self._copy_timestamp(pending['intent'])
@@ -1353,6 +1497,7 @@ class ClipboardSync(QObject):
 
     def _upload(self,pending):
         if not self._valid_task(pending) or not pending['staged'] or not pending['prepared'] or pending.get('uploading'):return
+        if not self._verified_file_origin(pending):return
         if not self.scheduler.connected:self._retry_on_reconnect=True;self.schedule.request();return
         if time.time()-pending['created_at']>=86400:self._pending=None;self.refresh();return
         item=pending['package']
@@ -1402,6 +1547,15 @@ class ClipboardSync(QObject):
             if total>0 and sent>=total:self._priority_flags(waiting=True,sending=False)
         self._request('PUT',f'/v1/clipboard/{pending["id"]}/content',uploaded,source=item['path'],headers=headers,
                       progress=progress,_task=pending,**options)
+
+    def _verified_file_origin(self,pending):
+        if ((self._history_file_roots or self._is_native and
+             (sys.platform=='win32' or mac_history_echo_memory()))
+                and (pending.get('package') or {}).get('kind')=='files'
+                and not pending.get('_file_origin_checked')):
+            self._unavailable_task(pending)
+            return False
+        return True
 
     def _retry(self):
         if not self._active():return
@@ -1586,11 +1740,16 @@ class ClipboardSync(QObject):
         self._applying=True
         try:
             self.clipboard.setMimeData(mime)
-            actual=signature(self._snapshot())
             if kind=='image' and data.get('raw') and data.get('mime'):
                 native=self.clipboard.mimeData()
                 matches=native is not None and bytes(native.data(data['mime']))==data['raw']
-            else:matches=actual==signature(value)
+                # The read-back bytes are sufficient proof and already have
+                # a worker-computed fingerprint. Do not synthesize a bitmap.
+                actual=signature(value) if matches else None
+                self._snapshot_available=matches
+            else:
+                actual=signature(self._snapshot())
+                matches=actual==signature(value)
             if not matches:
                 native=self.clipboard.mimeData()
                 if native is not None and bytes(native.data(SYNC_MARKER))==(identity or self._seen).encode('ascii'):

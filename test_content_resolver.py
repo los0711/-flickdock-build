@@ -2,10 +2,12 @@
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import random
 from pathlib import Path
 import tempfile
 import threading
 import time
+from unittest.mock import patch
 from urllib.parse import quote, urlsplit
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -32,6 +34,16 @@ assert image.save(jpeg_buffer, "JPEG")
 JPEG = bytes(jpeg_buffer.data())
 SVG = b'''<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><defs><linearGradient id="g"><stop stop-color="blue"/><stop offset="1" stop-color="red"/></linearGradient></defs><rect width="32" height="32" fill="url('#g')"/><script>alert(1)</script><image href="file:///private/file.png"/></svg>'''
 
+
+pixels = random.Random(1840).randbytes(1024 * 1024)
+batch_image = QImage(pixels, 1024, 1024, 1024, QImage.Format_Grayscale8)
+batch_buffer = QBuffer()
+batch_buffer.open(QIODevice.WriteOnly)
+assert batch_image.save(batch_buffer, "PNG")
+BATCH_PNG = bytes(batch_buffer.data())
+batch_requests = []
+DATA_PAGE = (b'<html><head><meta property="og:title" content="Data cover"><meta property="og:image" '
+             b'content="data:image/png;base64,' + base64.b64encode(PNG) + b'"></head></html>')
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -66,7 +78,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/slow":
             time.sleep(.25)
-        if path == "/page":
+        if path == "/batch":
+            batch_requests.append(self.path)
+            body, content_type = BATCH_PNG, "image/png"
+        elif path == "/page-data":
+            body, content_type = DATA_PAGE, "text/html"
+        elif path == "/page":
             body = '''<!doctype html><html><head><title>fallback</title><meta property="og:title" content="测试网页标题"><meta name="description" content="正文描述"><meta property="og:image" content="/image"><meta property="og:site_name" content="Local Test"></head><body>content</body></html>'''.encode()
             content_type = "text/html; charset=utf-8"
         elif path == "/page-cover-fails":
@@ -253,6 +270,127 @@ try:
     small.close()
     assert not list(root.rglob("*.txt")), "no native URL or text becomes a plaintext capture file"
     assert not resolver.pending_refs
+    # Hold a real, fully written partial on the disk worker. Releasing it after
+    # cancellation must never publish an obsolete file, even after owner teardown.
+    from PySide6.QtCore import QCoreApplication, QEvent, QObject
+    import content_resolver as implementation
+
+    def until(predicate):
+        deadline = time.monotonic() + 5
+        while not predicate() and time.monotonic() < deadline:
+            pause(5)
+        assert predicate(), "Worker or GUI event did not complete"
+
+    for action in ("cancel", "replace", "timeout", "close", "delete-owner"):
+        owner = QObject()
+        retained_results = []
+        folder = root / ("worker-" + action)
+        target = ContentResolver(repo, lambda: folder, lambda _: True, parent=owner,
+                                 timeout_ms=250 if action == "timeout" else 5000)
+        def received(_, value):
+            assert threading.get_ident() == gui_thread
+            retained_results.append(value)
+        target.resolved.connect(received)
+        release, staged = threading.Event(), threading.Event()
+        original_stage = implementation._stage_image
+        gui_thread = threading.get_ident()
+        def held_stage(*args):
+            assert threading.get_ident() != gui_thread
+            value = original_stage(*args)
+            if not staged.is_set():
+                staged.set()
+                assert release.wait(5)
+            return value
+        with patch.object(implementation, "_stage_image", held_stage):
+            target.resolve("same", data)
+            try:
+                until(staged.is_set)
+                future = target._jobs["same"].future
+                assert len(list(folder.glob("*.part"))) == 1
+                if action == "replace":
+                    target.resolve("same", data)
+                elif action == "timeout":
+                    until(lambda: bool(retained_results))
+                    assert "超时" in retained_results[0]["error"]
+                elif action == "delete-owner":
+                    owner.deleteLater()
+                    QCoreApplication.sendPostedEvents(owner, QEvent.Type.DeferredDelete)
+                elif action == "close":
+                    target.close()
+                else:
+                    assert target.cancel("same")
+            finally:
+                release.set()
+            until(future.done)
+            until(lambda: not list(folder.glob("*.part")))
+            if action == "replace":
+                until(lambda: bool(retained_results))
+                assert len(retained_results) == 1 and not retained_results[0]["error"]
+                assert Path(retained_results[0]["path"]).read_bytes() == PNG
+            elif action != "timeout":
+                assert not retained_results
+        assert len(list(folder.iterdir())) == (1 if action == "replace" else 0)
+        if action != "delete-owner":
+            target.close()
+            owner.deleteLater()
+            QCoreApplication.sendPostedEvents(owner, QEvent.Type.DeferredDelete)
+    print("PASS worker cancellation, replacement, timeout, close and owner deletion discard staged files")
+    # Hold both disk workers after writing differently named real PNG files.
+    # Further URL placeholders must not initiate HTTP reads while bodies are held.
+    batch_directory = root / "backpressure"
+    batch_results, staged_refs = {}, []
+    batch = ContentResolver(repo, lambda: batch_directory, lambda _: True,
+                            on_ready=lambda ref, value: batch_results.__setitem__(ref, value))
+    batch.network.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+    gate = threading.Event()
+    def congested_stage(*args):
+        result = original_stage(*args)
+        staged_refs.append(result.path)
+        assert gate.wait(8)
+        return result
+    with patch.object(implementation, "_stage_image", congested_stage):
+        count = 24
+        for index in range(count):
+            batch.resolve(str(index), base + "/batch?" + str(index))
+        try:
+            until(lambda: len(staged_refs) == implementation.PREVIEW_WORKERS)
+            assert len(batch_requests) == 2
+            assert sum(path.stat().st_size for path in batch_directory.iterdir()) == 2 * len(BATCH_PNG)
+            assert all(not job.body and job.reply is None for job in batch._queued.values())
+            assert len(batch._queued) == count - 2
+            assert batch.cancel("0") and batch.cancel("1")
+            pause(60)
+            assert len(batch_requests) == 2, "Cancellation cannot release bytes still held by a worker"
+        finally:
+            gate.set()
+        until(lambda: len(batch_results) == count - 2)
+    assert set(batch_results) == {str(i) for i in range(2, count)}
+    assert len(list(batch_directory.iterdir())) == count - 2 and not list(batch_directory.glob("*.part"))
+    assert all(Path(value["path"]).read_bytes() == BATCH_PNG for value in batch_results.values())
+    batch.close()
+    print(f"PASS rolling admission: 24 one-MiB URLs, two HTTP bodies while blocked, 22 byte-checked images after cancel")
+
+    # Network bytes and the decoded bytes of a data: cover consume one quota.
+    for limit in (len(DATA_PAGE) + len(PNG), len(DATA_PAGE) + len(PNG) - 1):
+        completed, totals = [], []
+        quota = ContentResolver(repo, lambda: root / "quota", lambda _: True, max_download_bytes=limit,
+                                on_ready=lambda ref, value: completed.append(value))
+        quota.network.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+        original_finish = quota._finish
+        def measured_finish(job, value):
+            totals.append(job.total)
+            original_finish(job, value)
+        with patch.object(quota, "_finish", measured_finish):
+            quota.resolve("quota", base + "/page-data")
+            until(lambda: bool(completed))
+        assert completed[0]["title"] == "Data cover"
+        if limit == len(DATA_PAGE) + len(PNG):
+            assert not completed[0]["error"] and totals == [limit]
+            assert Path(completed[0]["preview_image"]).read_bytes() == PNG
+        else:
+            assert completed[0]["error"] and "preview_image" not in completed[0]
+        quota.close()
+    print("PASS HTTP page and decoded data: cover enforce the same cumulative byte limit")
     print("CONTENT_RESOLVER_OK")
 finally:
     resolver.close()

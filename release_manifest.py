@@ -32,10 +32,14 @@ VERSION_RE=re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z')
 HASH_RE=re.compile(r'[0-9a-f]{64}\Z')
 RUNTIME_SOURCES=(
     'translation_document.py','translation_alignment.py','speech_export.py',
+    'live_translation.py', 'live_translation_draft.py', 'live_translation_editor.py',
+    'live_translation_motion.py', 'assets/motion/zap.json', 'assets/motion/navigation.json',
     'notice_cluster.py','crash_diagnostics.py','text_preview.py','qt_lifetime.py','theme_accent.py','settings_live.py',
     'magnetic_settings.py','magnetic_editor.py','edge_native_icons.py','monitor_diagram.py','accent_presets.py','verify_magnetic.py',
-    'translation_languages.py', 'translation_api.py', 'translation_controller.py', 'translation_notice.py', 'settings_navigation.py',
+    'translation_languages.py', 'translation_api.py', 'translation_controller.py', 'translation_notice.py', 'translation_focus.py', 'settings_navigation.py',
     'translator_store.py','translator_session.py','translator_widgets.py','translator_speech.py','translator_panel.py','translator_history.py','translator_manager.py','breeze_speech_api.py','file_pins.py','border_reveal.py','verify_translator.py',
+    'verify_finder_magnetic.py','verify_saved_screenshots.py',
+    'clipboard_history_native.py','clipboard_history_panel.py','clipboard_history_runtime.py','clipboard_history_store.py','screenshot_history.py','shelf_direct.py',
     'shelf_ui_common.py','shelf_file_tools.py','shelf_drop_zone.py','file_preview.py',
     'overview_ui.py','shelf_window.py','dock_handle.py','sync_runtime.py','transfer_runtime.py','sync_contracts.py',
     
@@ -51,7 +55,7 @@ RUNTIME_SOURCES=(
     'surface_morph.py','surface_elements.py','ui_theme.py','widget_retirement.py','item_transitions.py','ui_transitions.py','app_version.py',
     'native_ui_common.py','reference_widgets.py','pointer_paste.py','settings_edge_hint.py','clipboard_sync.py','clipboard_inbox.py','clipboard_identity.py','clipboard_preview.py','verify_clipboard.py','transfer_priority.py','upload_lanes.py','runtime_cleanup.py','window_chrome.py','dropdown_motion.py','intake_notice.py','display_triggers.py','shelf_intake_limit.py','shelf_capacity.py',
     'update_client.py','update_download.py','update_signatures.py','update_dialog.py','update_controller.py','update_notice.py','release_history.py','network_environment.py','network_diagnostics.py','ci_mac_update_runtime.py','ci_utility_windows.py',
-    'platform_startup.py','platform_native.py','mac_updates.py','mac_entry.py','runtime_macos.py','mac_permissions.py','mac_permissions_ui.py',
+    'platform_startup.py','platform_native.py','mac_updates.py','mac_entry.py','runtime_macos.py','mac_permissions.py','mac_permissions_ui.py','mac_permission_guide.py',
     'account_store.py','cloud_api.py','cloud_config.py','cloud_events.py','account_service.py','account_panel.py',
     'shelf_sync.py','shelf_journal.py','sync_scheduler.py','shared_clipboard_files.py','sync_files.py','sync_adapter.py','verify_cloud.py','shortcut_preview.py','update_completion.py','native_clipboard_reader.py',
     'lan_transfer.py','lan_account.py','lan_panel.py','transfer_visuals.py','transfer_workbench.py','owned_files.py','verify_transfers.py','transfer_diagnostics.py',
@@ -60,6 +64,8 @@ RUNTIME_SOURCES=(
     
 )
 MAINTAINED_TESTS=(
+    'test_auto_clipboard_translation.py',
+    'test_live_translation_card.py',
     'test_glass_ui_v1839.py',
     'test_dropdown_fan_v1839.py',
     'test_edge_magnetic_v1842.py','test_edge_magnetic_v1841.py','test_edge_magnetic_v1840.py','test_edge_magnetic_v1839.py','test_edge_absorb_v1840.py',
@@ -129,9 +135,17 @@ MAINTAINED_TESTS=(
     'test_shelf_raise_v1810.py','test_intake_first_frame_v1810.py',
     'test_sync_remote_commit_wakeup.py','test_cloud_file_status_v1810.py',
     'test_trigger_reliability_v1810.py','test_event_stream_wiring_v1810.py',
+    'test_local_clipboard_history.py','test_saved_screenshots.py',
     'test_remote_transfer_actions_v1812.py',
 )
 SOURCE_FILES=RUNTIME_SOURCES+MAINTAINED_TESTS+(
+    'aligned_words.py','test_awesome_alignment.py',
+    'ci_live_editor_card.py','ci_live_editor_native.py','ci_live_translation_web.py',
+    'ci_mac_electron_editor.py','ci_mac_pkg_overwrite.py','ci_mac_clipboard_offscreen.py','ci_seda_web_editor.cjs','ci_seda_web_editor.py',
+    '.github/workflows/verify-retained-mac.yml','.github/workflows/verify-shelf-route-packages.yml',
+    'cloud/migrations/0009_service_configuration.sql',
+    'cloud/src/admin-access.ts','cloud/src/admin-ui.ts','cloud/src/awesome-align.ts','cloud/src/chat-provider.ts',
+    'cloud/src/service-admin.ts','cloud/src/service-config.ts','cloud/src/service-health.ts','cloud/test/service-admin.mjs',
     'test_translator_v1844.py','test_workspace_translator_v1845.py','test_translator_controls_v1846.py','test_translator_workflow_v1847.py','test_translator_controls_v1848.py','test_polish_outline_v1849.py','test_overview_translator_followup.py','soak_translator_v1844.py','cloud/src/translation_units.ts','cloud/test/translation-units.mjs','cloud/test/speech-preview.mjs',
     'TRANSLATOR.md','cloud/src/speech.ts','cloud/test/speech.mjs','cloud/test/speech-route.mjs','cloud/test/translator-workbench.mjs',
     'EDGE_MAGNETIC.md','bench_edge_magnetic.py','bench_edge_drop.py',
@@ -141,9 +155,9 @@ SOURCE_FILES=RUNTIME_SOURCES+MAINTAINED_TESTS+(
     'licenses/JetBrainsMono-OFL.txt',
     'cloud/test/translation-route.mjs','assets/models/lid.176.ftz',
     'assets/flags/cn.svg', 'assets/flags/cz.svg', 'assets/flags/de.svg', 'assets/flags/dk.svg', 'assets/flags/es.svg', 'assets/flags/fi.svg', 'assets/flags/fr.svg', 'assets/flags/gr.svg', 'assets/flags/id.svg', 'assets/flags/il.svg', 'assets/flags/in.svg', 'assets/flags/it.svg', 'assets/flags/jp.svg', 'assets/flags/kr.svg', 'assets/flags/manifest.json', 'assets/flags/my.svg', 'assets/flags/nl.svg', 'assets/flags/no.svg', 'assets/flags/ph.svg', 'assets/flags/pl.svg', 'assets/flags/pt.svg', 'assets/flags/ro.svg', 'assets/flags/ru.svg', 'assets/flags/sa.svg', 'assets/flags/se.svg', 'assets/flags/th.svg', 'assets/flags/tr.svg', 'assets/flags/tw.svg', 'assets/flags/ua.svg', 'assets/flags/us.svg', 'assets/flags/vn.svg', 'licenses/Flag-Icons-LICENSE.txt', 'licenses/FASTTEXT-LICENSE.txt', 'licenses/FASTTEXT-MODEL-ATTRIBUTION.txt', 'licenses/Paper-Notice-Motion-LICENSE.txt', 'cloud/src/translation.ts', 'cloud/test/translation.mjs', 'TRANSLATION.md',
-    'ci_cross_device.py','ci_upload_profile.py','ci_vpn.py','ci_mac_video_compat.py','ci_mac_video_compositor.py','ci_media_preview_legacy.py',
+    'ci_clipboard_history_native.py','ci_finder_element.swift','ci_windows_drag_preview.py','ci_shelf_direct_live.py','ci_shelf_routes_live.py','ci_cross_device.py','ci_upload_profile.py','ci_vpn.py','ci_mac_video_compat.py','ci_mac_video_compositor.py','ci_media_preview_legacy.py',
     
-    '.github/workflows/native-clipboard.yml','.github/workflows/mac-video-probe.yml',
+    '.github/workflows/native-clipboard.yml','.github/workflows/mac-video-probe.yml','.github/workflows/shelf-direct-live.yml',
     'FlickDock.spec','FlickDock.iss','version_info.txt','ChineseSimplified.isl','windows-network.ps1',
     'flickdock.ico','THIRD_PARTY_NOTICES.md','bundle_policy.py',
     'release_manifest.py','release_macos.py','release_signing.py','package_source.py','PUBLISHING.md','README.md','AGENTS.md','ARCHITECTURE.md','GLOSSARY.md','TRANSFER_DIAGNOSTICS.md','UI_REFERENCE_IMPLEMENTATION.md','HIG_DESIGN.md','SHADCN_QT_DESIGN.md','TRANSPORT_V1824.md','.gitignore','.gitattributes',
@@ -152,7 +166,8 @@ SOURCE_FILES=RUNTIME_SOURCES+MAINTAINED_TESTS+(
     'bench_morph_v161.py','bench_cold_expand_v162.py','bench_clear_confirm_v161.py',
     'bench_cloud_latency_v183.py','bench_cloud_events_v183.py','bench_cloud_transfer_v188.py',
     'bench_lan_throughput_v183.py','bench_lan_smallfiles_v1837.py','bench_resources_v1822.py','bench_ui_resources_v1822.py','bench_idle_resources_v1822.py','performance_metrics.py',
-    'assets/ui/qtbase_zh_CN.qm',
+    'assets/ui/qtbase_zh_CN.qm','assets/ui/edge-demo-compact-dark.png','assets/ui/edge-demo-compact-light.png',
+    'assets/ui/edge-demo-expanded-dark.png','assets/ui/edge-demo-expanded-light.png',
     'licenses/Python-LICENSE.txt','licenses/KokonutUI-MIT.txt',
     'licenses/FFmpeg-LICENSE.txt','licenses/LGPL-3.0.txt','licenses/GPL-3.0.txt','licenses/PyInstaller-COPYING.txt',
     'licenses/OpenSSL-LICENSE.txt','licenses/Cloud-Client-LICENSES.txt','licenses/Lucide-LICENSE.txt','licenses/Release-Crypto-LICENSES.txt','licenses/Video-LICENSES.txt',

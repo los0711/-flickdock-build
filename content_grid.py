@@ -46,6 +46,7 @@ class IconItem(QWidget):
         self.setFixedSize(GRID_COLUMN_WIDTH_PX,GRID_CARD_HEIGHT_PX)
         self.setSizePolicy(QSizePolicy.Fixed,QSizePolicy.Fixed)
         self._keyboard_focus=False
+        self._paint_labels=None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
@@ -158,22 +159,23 @@ class IconItem(QWidget):
             if QRectF(4,4,32,32).contains(event.position()):
                 self.popup.select_item(self.ref,toggle=True)
                 self._pending_deselect=False
-                self._refresh_selection();event.accept();return
+                event.accept();return
             self._pending_deselect=(self.ref in self.popup.selected and not event.modifiers() &
                 (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
-            if hasattr(self.popup, 'select_item') and not self._pending_deselect:
-                self.popup.select_item(self.ref, bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier),bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
-            elif event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-                if self.ref in self.popup.selected:
-                    self.popup.selected.remove(self.ref)
-                else:
-                    self.popup.selected.add(self.ref)
-            elif self.ref not in self.popup.selected:
-                self.popup.selected = {self.ref}
-            self._refresh_selection()
-            if hasattr(self.popup,'restore_selected_preview'): self.popup.restore_selected_preview()
-            else:self.popup.preview.show_path(getattr(self.popup, 'primary_selection', None) or self.ref)
-            self.motion.animate({"down": 1}, response=.12, damping=1)
+            if hasattr(self.popup, 'select_item'):
+                if not self._pending_deselect:
+                    self.popup.select_item(self.ref, bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier),bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+            else:
+                if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                    self.popup.selected.symmetric_difference_update({self.ref})
+                elif self.ref not in self.popup.selected:
+                    self.popup.selected = {self.ref}
+                self._refresh_selection()
+                self.popup.preview.show_path(getattr(self.popup, 'primary_selection', None) or self.ref)
+            from ui_transitions import motion_allowed
+            if self.motion.motion and motion_allowed():
+                self.motion.jump({"down": max(.55,self.motion.values["down"])})
+                self.motion.animate({"down": 1}, response=.12, damping=1)
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept();return
         super().mousePressEvent(event)
@@ -270,12 +272,13 @@ class IconItem(QWidget):
             self.set_selected(actual)
         painter = QPainter(self)
         painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
-        v=self.motion.values;c=palette()
-        scale=1-.025*max(0,min(1,v['down']))
-        center = self.rect().center()
-        painter.translate(center.x(), center.y())
-        painter.scale(scale, scale)
-        painter.translate(-center.x(), -center.y())
+        scale=1-.025*max(-.12,min(1.,self.motion.values['down']))
+        if scale!=1:
+            center=QRectF(self.rect()).center()
+            painter.translate(center)
+            painter.scale(scale,scale)
+            painter.translate(-center)
+        c=palette()
         fill=ink(self._fill_role(actual,c))
         paint_rounded_surface(painter,self.rect(),c['card_radius'],fill,ink(c['grid_selected_border'] if actual else c['border']))
         self._paint_check(painter,actual,c)
@@ -285,14 +288,30 @@ class IconItem(QWidget):
         painter.drawPixmap(QPointF(x,11-lift),art);draw_status(painter,QRectF(x+34,45-lift,18,18),self.cloud_status,state)
         if thumbnail_transfer_progress_visible(state):
             draw_progress_badge(painter,QRectF(x+55,46,16,16),state)
-        font=QFont(painter.font());font.setPixelSize(12);set_ui_weight(font,600);painter.setFont(font);painter.setPen(QColor(c['grid_selected_text'] if actual else c['text']))
-        painter.drawText(QRectF(12,68,self.width()-24,18),Qt.AlignCenter,painter.fontMetrics().elidedText(self.title.replace('\n',' '),Qt.ElideRight,self.width()-24))
-        font.setPixelSize(10);set_ui_weight(font,400);painter.setFont(font);painter.setPen(QColor(c['file_description']))
-        painter.drawText(QRectF(10,90,self.width()-20,16),Qt.AlignCenter,painter.fontMetrics().elidedText(self._detail_text,Qt.ElideRight,self.width()-20))
-        from native_ui_common import technical_font
-        painter.setFont(technical_font(font))
-        painter.drawText(QRectF(10,108,self.width()-20,16),Qt.AlignCenter,painter.fontMetrics().elidedText(self._upload_text,Qt.ElideRight,self.width()-20))
+        self._draw_labels(painter,c,actual)
         painter.end()
+
+    def _draw_labels(self,painter,colors,selected):
+        width=self.width()
+        base=painter.font()
+        key=(width,base.key(),self.title,self._detail_text,self._upload_text)
+        if self._paint_labels is None or key!=self._paint_labels[0]:
+            from native_ui_common import technical_font
+            title=QFont(base);title.setPixelSize(12);set_ui_weight(title,600)
+            detail=QFont(base);detail.setPixelSize(10);set_ui_weight(detail,400)
+            rows=((title,QRectF(12,68,width-24,18),self.title.replace('\n',' ')),
+                  (detail,QRectF(10,90,width-20,16),self._detail_text),
+                  (technical_font(detail),QRectF(10,108,width-20,16),self._upload_text))
+            labels=[]
+            for font,rect,text in rows:
+                painter.setFont(font)
+                labels.append((font,rect,painter.fontMetrics().elidedText(text,Qt.ElideRight,int(rect.width()))))
+            self._paint_labels=key,labels
+        description=QColor(colors['file_description'])
+        title_color=QColor(colors['grid_selected_text' if selected else 'text'])
+        for (font,rect,text),color in zip(self._paint_labels[1],(title_color,description,description)):
+            painter.setFont(font);painter.setPen(color)
+            painter.drawText(rect,Qt.AlignCenter,text)
 
     def _fill_role(self,selected,colors):
         focused=self.hasFocus() and self._keyboard_focus
@@ -328,7 +347,7 @@ class IconItem(QWidget):
                         self.popup.shelf.content.transfers.get(self.ref),
                         SharedText(rect(12,68,self.width()-24,18),self.title.replace('\n',' '),title,
                                    ink(c['grid_selected_text' if selected else 'text']),.5),
-                        SharedText(rect(10,90,self.width()-20,16),self._detail_text,detail,meta,.5),
+                        SharedText(rect(10,90,self.width()-20,16),self._detail_text,detail,meta,.5,elide=Qt.ElideLeft),
                         SharedText(rect(10,108,self.width()-20,16),self._upload_text,technical_font(detail),meta,.5),
                         ink(self._fill_role(selected,c)),ink(c['grid_selected_border' if selected else 'border']),c['card_radius'],
                         self._selection_pose(selected,c,origin),decorations)

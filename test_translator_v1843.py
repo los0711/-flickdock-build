@@ -114,6 +114,26 @@ class SessionTests(unittest.TestCase):
 
 
 class StorageTests(unittest.TestCase):
+    def test_manual_translation_is_default_and_explicit_preferences_win(self):
+        self.assertFalse(defaults()['live'])
+        self.assertFalse(normalize({'schema_version':1})['live'])
+        with tempfile.TemporaryDirectory() as directory:
+            store=TranslatorStore(directory,autoload=False)
+            api=FakeApi()
+            session=TranslatorSession(api,store,detector=lambda text:'英语')
+            try:
+                session.edit_source('New draft.')
+                self.assertFalse(session.debounce.isActive())
+                session.set_live(True)
+                self.assertTrue(session.debounce.isActive())
+            finally:
+                session.close()
+            saved=TranslatorStore(directory)
+            try:
+                self.assertTrue(settle(lambda:saved.ready,2))
+                self.assertTrue(saved.data['live'])
+            finally:saved.close()
+
     def test_no_classification_tags_and_validated_delay(self):
         data=defaults();data.update(source=[],target={},debounce_ms=1700)
         result=normalize(data);self.assertEqual(result['source'],'auto');self.assertEqual(result['target'],'en');self.assertEqual(result['debounce_ms'],1700)

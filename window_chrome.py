@@ -1,6 +1,6 @@
 """Resizable utility windows; no hooks, polling or changes to shelf geometry."""
 from __future__ import annotations
-import atexit,json,sys,weakref
+import atexit,sys,weakref
 from pathlib import Path
 from PySide6.QtCore import QCoreApplication,QObject,QEvent,QPoint,QRect,QRectF,QSize,Qt,QTimer
 from PySide6.QtGui import QColor,QCursor,QGuiApplication,QPainter,QPen
@@ -10,9 +10,29 @@ from platform_native import native_input_available
 from shiboken6 import isValid
 
 _dock_windows=weakref.WeakSet()
-_chromes=weakref.WeakSet()
 _last_minimized=None
 WINDOW_CONTROL_RADIUS_PX=RADIUS_CONTROL_PX
+_WINDOW_EVENTS=frozenset((QEvent.Show,QEvent.WinIdChange,QEvent.WindowStateChange,QEvent.Resize,QEvent.Hide))
+_POINTER_EVENTS=frozenset((QEvent.MouseButtonPress,QEvent.MouseButtonDblClick,QEvent.MouseMove,QEvent.MouseButtonRelease))
+
+
+class _ChromeEvents(QObject):
+    """Dispatch once per Qt event. A child receives input through its own window."""
+
+    def eventFilter(self,watched,event):
+        kind=event.type()
+        if kind in _POINTER_EVENTS:
+            if not isinstance(watched,QWidget):return False
+            window=watched.window()
+        elif kind in _WINDOW_EVENTS:
+            window=watched
+        else:
+            if kind==QEvent.ApplicationActivate and watched is self.parent() and sys.platform=='darwin':
+                QTimer.singleShot(0,watched,_restore_minimized_utility)
+            return False
+        chrome=getattr(window,'_flickdock_window_chrome',None)
+        if chrome is None or not isValid(chrome) or QCoreApplication.closingDown():return False
+        return chrome.handle_event(watched,event,kind)
 
 
 def ensure_native_resize(window):
@@ -46,8 +66,8 @@ def ensure_native_resize(window):
 def _shutdown_chrome():
     app=QApplication.instance()
     if app is not None and isValid(app):
-        for chrome in tuple(_chromes):
-            if isValid(chrome):app.removeEventFilter(chrome)
+        events=getattr(app,'_flickdock_chrome_events',None)
+        if events is not None and isValid(events):app.removeEventFilter(events)
 
 atexit.register(_shutdown_chrome)
 
@@ -163,15 +183,26 @@ class _WindowButton(QPushButton):
         p.end()
 
 
+def utility_window_flags(flags):
+    if sys.platform=='win32':
+        flags|=Qt.WindowMinimizeButtonHint|Qt.WindowMaximizeButtonHint|Qt.WindowSystemMenuHint
+    return flags
+
+
 class WindowChrome(QObject):
     def __init__(self,window,title_bar,settings,key,*,surface=None,system_resize=True):
         super().__init__(window);self.window=window;self.title=title_bar;self.surface=surface or window
-        self.key=key;self.path=Path(settings.base)/'window-sizes.json';self._drag=None;self._cursor=False
+        # Retain the diagnostic path for full settings stores. Session-only
+        # dialogs do not require storage, and the chrome never writes it.
+        base=getattr(settings,'base',None)
+        self.path=Path(base)/'window-sizes.json' if base is not None else None
+        self.key=key;self._drag=None;self._cursor=False
         self.default_size=QSize(892,632) if key=="settings" else QSize(980,704)
         self._normal=window.size();self._restoring=False
         self._native_resize=False;self._native_configuring=False;self._system_resize=system_resize
         if sys.platform=='win32':
-            window.setWindowFlags(window.windowFlags()|Qt.WindowMinimizeButtonHint|Qt.WindowMaximizeButtonHint|Qt.WindowSystemMenuHint)
+            flags=utility_window_flags(window.windowFlags())
+            if window.windowFlags()!=flags:window.setWindowFlags(flags)
             old=getattr(window,'close_button',None)
             if old is not None:title_bar.layout().removeWidget(old);old.hide()
             controls=QWidget(title_bar)
@@ -186,8 +217,11 @@ class WindowChrome(QObject):
             if old is not None:window.close_button.setAccessibleName(old.accessibleName())
         self._save_timer=QTimer(self);self._save_timer.setSingleShot(True);self._save_timer.setInterval(400)
         self._save_timer.timeout.connect(self.save_size)
-        QApplication.instance().installEventFilter(self)
-        _chromes.add(self)
+        window._flickdock_window_chrome=self
+        app=QApplication.instance()
+        if not hasattr(app,'_flickdock_chrome_events'):
+            events=app._flickdock_chrome_events=_ChromeEvents(app)
+            app.installEventFilter(events)
         window.finished.connect(lambda *_:dock_window_state(window,False))
         from ui_transitions import WindowFade
         # ReferenceModalDialog already owns its show/close transition.
@@ -231,14 +265,7 @@ class WindowChrome(QObject):
         if abs(point.y()-rect.bottom())<=5:edges|=Qt.BottomEdge
         return edges
 
-    def eventFilter(self,watched,event):
-        kind=event.type()
-        if kind==QEvent.ApplicationActivate and watched is QApplication.instance() and sys.platform=='darwin':
-            QTimer.singleShot(0,watched,_restore_minimized_utility)
-            return False
-        if kind not in (QEvent.Show,QEvent.WinIdChange,QEvent.WindowStateChange,QEvent.Resize,QEvent.Hide,
-                        QEvent.MouseButtonPress,QEvent.MouseButtonDblClick,QEvent.MouseMove,QEvent.MouseButtonRelease):return False
-        if QCoreApplication.closingDown() or not isValid(self.window):return False
+    def handle_event(self,watched,event,kind):
         w=self.window
         if watched is w:
             if self._system_resize and kind in (QEvent.Show,QEvent.WinIdChange,QEvent.WindowStateChange) and not self._native_configuring:
@@ -253,27 +280,29 @@ class WindowChrome(QObject):
             elif kind==QEvent.WindowStateChange:
                 dock_window_state(w,w.isVisible() or w.isMinimized())
             elif kind==QEvent.Show:dock_window_state(w,True)
-        if kind not in (QEvent.MouseButtonPress,QEvent.MouseButtonDblClick,QEvent.MouseMove,QEvent.MouseButtonRelease):return False
-        if not isinstance(watched,QWidget) or watched.window() is not w:return False
+        if kind not in _POINTER_EVENTS:return False
         global_point=event.globalPosition().toPoint();point=w.mapFromGlobal(global_point)
         edges=self._edges(point)
+        released=kind==QEvent.MouseButtonRelease and event.button()==Qt.LeftButton
+        if self._drag and (kind==QEvent.MouseMove or released):
+            # The last move may be coalesced. Commit the release coordinate
+            # using the same press-time bounds as all the intermediate frames.
+            start,rect,drag_edges=self._drag;delta=global_point-start;target=QRect(rect)
+            if released:self._drag=None
+            if not drag_edges:target.moveTopLeft(rect.topLeft()+delta)
+            else:
+                if drag_edges&Qt.LeftEdge:target.setLeft(min(rect.left()+delta.x(),rect.right()-w.minimumWidth()+1))
+                if drag_edges&Qt.RightEdge:target.setRight(max(rect.right()+delta.x(),rect.left()+w.minimumWidth()-1))
+                if drag_edges&Qt.TopEdge:target.setTop(min(rect.top()+delta.y(),rect.bottom()-w.minimumHeight()+1))
+                if drag_edges&Qt.BottomEdge:target.setBottom(max(rect.bottom()+delta.y(),rect.top()+w.minimumHeight()-1))
+            if target!=w.geometry():w.setGeometry(target)
+            event.accept();return True
         if kind==QEvent.MouseMove:
-            if self._drag:
-                start,rect,drag_edges=self._drag;delta=global_point-start;target=QRect(rect)
-                if not drag_edges:target.moveTopLeft(rect.topLeft()+delta)
-                else:
-                    if drag_edges&Qt.LeftEdge:target.setLeft(min(rect.left()+delta.x(),rect.right()-w.minimumWidth()+1))
-                    if drag_edges&Qt.RightEdge:target.setRight(max(rect.right()+delta.x(),rect.left()+w.minimumWidth()-1))
-                    if drag_edges&Qt.TopEdge:target.setTop(min(rect.top()+delta.y(),rect.bottom()-w.minimumHeight()+1))
-                    if drag_edges&Qt.BottomEdge:target.setBottom(max(rect.bottom()+delta.y(),rect.top()+w.minimumHeight()-1))
-                if target!=w.geometry():w.setGeometry(target)
-                event.accept();return True
             if edges:
                 diagonal=(bool(edges&Qt.LeftEdge) and bool(edges&Qt.TopEdge)) or (bool(edges&Qt.RightEdge) and bool(edges&Qt.BottomEdge))
                 cursor=Qt.SizeFDiagCursor if diagonal else Qt.SizeBDiagCursor if (edges&(Qt.LeftEdge|Qt.RightEdge) and edges&(Qt.TopEdge|Qt.BottomEdge)) else Qt.SizeHorCursor if edges&(Qt.LeftEdge|Qt.RightEdge) else Qt.SizeVerCursor
                 w.setCursor(cursor);self._cursor=True
             elif self._cursor:w.unsetCursor();self._cursor=False
-        if kind==QEvent.MouseButtonRelease and self._drag:self._drag=None;event.accept();return True
         if kind==QEvent.MouseButtonPress and event.button()==Qt.LeftButton and edges:
             if not (self._system_resize and native_input_available() and (sys.platform!='win32' or self._native_resize) and w.windowHandle() and w.windowHandle().startSystemResize(edges)):
                 self._drag=(global_point,QRect(w.geometry()),edges)

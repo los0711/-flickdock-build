@@ -40,6 +40,7 @@ SAME_ACCOUNT_BADGE_PADDING_PX = 5
 SAME_ACCOUNT_BADGE_GAP_PX = 6
 DEVICE_ACTION_SHIFT_PX = 8
 DEVICE_POPUP_GAP_PX = 5
+DEVICE_ROW_INSETS = (5,0,-5,0)
 
 
 def _paint_account_badge(painter,x,center_y,dark):
@@ -53,6 +54,7 @@ def _paint_account_badge(painter,x,center_y,dark):
     return rect.width()+SAME_ACCOUNT_BADGE_GAP_PX
 CODE_REFRESH_POLL_MS = 250
 CODE_PROGRESS_MAX = 1000
+TRANSFER_MODE_SLIDE_MS = 150
 
 
 def _label(value='', parent=None, *, muted=False):
@@ -74,14 +76,15 @@ def _transfer_context(widget):
 
 class _PressButton(QPushButton):
     def _surface_style(self):
-        theme,route_hint,pairing=_transfer_context(self)
+        theme,route_hint,_=_transfer_context(self)
         c=ui_colors(theme if theme in ('dark','light') else 'light')
         name=self.objectName();hover=self.underMouse() and self.isEnabled();down=self.isDown() and self.isEnabled()
         enabled=self.isEnabled();edge=None;radius=RADIUS_CONTROL_PX
         if self.property('trafficColor'):
             return self.property('trafficColor'),None,6
         if name=='transferModeSegment':
-            fill=c['selected'] if not self.isChecked() and (hover or self.property('keyboardFocus')) else 'transparent'
+            fill=(c['selected'] if not self.isChecked() and not self.parentWidget().selection_is_moving()
+                  and (hover or self.property('keyboardFocus')) else 'transparent')
         elif name=='lanDialogClose':fill=c['red'] if hover else 'transparent'
         elif name=='lanDialogBack':fill=c['hover'] if hover else c['control']
         elif route_hint:
@@ -93,8 +96,6 @@ class _PressButton(QPushButton):
             edge=c['border'] if enabled else None
         elif name=='lanOfferReject':
             fill=c['hover'] if hover else c['card'];edge=c['border']
-        elif name=='lanSendCodeValue' and pairing:
-            fill=c['control'] if not enabled else c['action_pressed'] if down else c['action_hover'] if hover else c['action']
         elif name=='lanDeckArrow':
             fill=c['control_pressed'] if down else c['control_hover'] if hover else c['control']
             radius=self.height()/2
@@ -294,7 +295,7 @@ class _ScanIndicator(QWidget):
         self._scanning = False
         self._phase = 0.
         from display_frames import FramePulse
-        self._timer = FramePulse(self)
+        self._timer = FramePulse(self,follow_refresh_rate=True)
         self._timer.timeout.connect(self._advance)
 
     def set_scanning(self, scanning):
@@ -359,7 +360,9 @@ class _DevicesCombo(QComboBox):
         from native_ui_common import prepare_combo_popup,show_rounded_combo
         dark=bool(getattr(self.itemDelegate(),'dark',False))
         c=ui_colors('dark' if dark else 'light')
-        prepare_combo_popup(popup,view,c,margin=5)
+        popup.setProperty('flickdockInlineDropdown',True)
+        popup.setProperty('flickdockDropdownRowsTogether',True)
+        prepare_combo_popup(popup,view,c,margin=5,highlight_insets=DEVICE_ROW_INSETS)
         show_rounded_combo(self,super().showPopup,gap=DEVICE_POPUP_GAP_PX)
         view.viewport().installEventFilter(self)
         view.installEventFilter(self)
@@ -433,7 +436,7 @@ class _DeviceDelegate(QStyledItemDelegate):
         marker=getattr(self.parent(),'_dropdown_highlight',None)
         moving=marker is not None and marker.paint(painter,QColor(background),RADIUS_CONTROL_PX,option.rect)
         if selected and not moving:
-            paint_rounded_surface(painter,QRectF(option.rect.adjusted(5,3,-5,-3)),RADIUS_CONTROL_PX,QColor(background))
+            paint_rounded_surface(painter,QRectF(option.rect.adjusted(*DEVICE_ROW_INSETS)),RADIUS_CONTROL_PX,QColor(background))
         icon_color = c['secondary']
         platform=index.data(Qt.ItemDataRole.UserRole+1)
         if platform=='windows':
@@ -1089,11 +1092,7 @@ class LanPanel(QFrame):
         columns = QHBoxLayout(); columns.setContentsMargins(0,0,0,0); columns.setSpacing(WORKBENCH_GAP_PX)
         self.left_column=QWidget(self)
         self.left_column.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Expanding)
-        left_outer=QVBoxLayout(self.left_column);left_outer.setContentsMargins(0,0,0,0);left_outer.setSpacing(8)
-        self.left_content=QWidget(self.left_column)
-        self.left_content.setObjectName('lanLeftContent');self.left_content.setAttribute(Qt.WA_StyledBackground,True)
-        left=QVBoxLayout(self.left_content);left.setContentsMargins(0,0,0,0);left.setSpacing(WORKBENCH_GAP_PX)
-        left.setSizeConstraint(QLayout.SetMinimumSize)
+        left=QVBoxLayout(self.left_column);left.setContentsMargins(0,0,0,0);left.setSpacing(WORKBENCH_GAP_PX)
         columns.addWidget(self.left_column,1)
         self.queue_area=_TransferSurface(self,self,'workbench');self.queue_area.setObjectName('lanPayloadArea')
         payload=QVBoxLayout(self.queue_area);payload.setContentsMargins(CARD_MARGIN_PX-1,CARD_MARGIN_PX-1,CARD_MARGIN_PX-1,CARD_MARGIN_PX-1);payload.setSpacing(10)
@@ -1147,13 +1146,17 @@ class LanPanel(QFrame):
         target.addStretch(1)
         target.addWidget(self.scan_indicator); target.addWidget(self.peer_count)
         send.addLayout(target)
+        self.left_content=QWidget(self.send_column)
+        self.left_content.setObjectName('lanLeftContent');self.left_content.setAttribute(Qt.WA_StyledBackground,True)
+        form=QVBoxLayout(self.left_content);form.setContentsMargins(0,0,0,0);form.setSpacing(8)
+        form.setSizeConstraint(QLayout.SetMinimumSize)
         self.devices = _DevicesCombo(self); self.devices.setMinimumHeight(32); self.devices.setMinimumWidth(0)
         self.devices.setObjectName('lanDevicePicker')
         self.devices.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.devices.setMinimumContentsLength(10); self.devices.setMaxVisibleItems(8)
         self.devices_view = QListView(self.devices)
         self.devices_view.setMouseTracking(True);self.devices_view.viewport().setMouseTracking(True)
-        self.devices_view.setSpacing(2)
+        self.devices_view.setSpacing(0)
         self.device_delegate = _DeviceDelegate(self.devices_view)
         self.devices_view.setItemDelegate(self.device_delegate)
         self.devices.setView(self.devices_view)
@@ -1162,14 +1165,14 @@ class LanPanel(QFrame):
         self.devices.remove_requested.connect(self._remove_recent)
         self._pending_peers=None
         self.devices.popup_closed.connect(self._apply_pending_peers,Qt.QueuedConnection)
-        send.addWidget(self.devices)
+        form.addWidget(self.devices)
         self.nearby_hint=_TransferSurface(self.send_column,self,'route');self.nearby_hint.setObjectName('lanRouteHint');nearby_row=QHBoxLayout(self.nearby_hint)
         nearby_row.setContentsMargins(10,6,10,6);nearby_row.setSpacing(8)
         nearby_text=_label('已在局域网发现此设备，推荐使用局域网传输',self.nearby_hint,muted=True)
         nearby_text.setWordWrap(True);nearby_row.addWidget(nearby_text,1)
         self.use_lan_button=_button('使用局域网',self.nearby_hint);nearby_row.addWidget(self.use_lan_button)
         self.use_lan_button.clicked.connect(self._recommend_lan);self.nearby_hint.hide()
-        if self._wan:send.addWidget(self.nearby_hint)
+        if self._wan:form.addWidget(self.nearby_hint)
         self.peer_code_label=_label('对方接收码',self.send_column)
         self.peer_code_label.setObjectName('lanMuted');self.peer_code_label.setVisible(self._wan)
         self.peer_code_input=_TransferLineEdit(self.send_column)
@@ -1210,28 +1213,28 @@ class LanPanel(QFrame):
             pair.addWidget(self.send_code,1)
             remote=QWidget(self.pairing_card);remote_layout=QVBoxLayout(remote);remote_layout.setContentsMargins(0,0,0,0);remote_layout.setSpacing(4)
             remote_layout.addWidget(self.peer_code_label);self.peer_code_input.setFixedHeight(36);remote_layout.addWidget(self.peer_code_input);remote_layout.addStretch(1)
-            pair.addWidget(remote,1);send.addWidget(self.pairing_card)
-        else:send.addWidget(self.send_code)
-        send.addStretch(1)
+            pair.addWidget(remote,1);form.addWidget(self.pairing_card)
+        else:
+            form.addWidget(self.send_code)
+            self.send_code.hide()
+        form.addStretch(1)
         self.send_button = _button('发送', self); self.send_button.setObjectName('lanPrimary')
         self.send_button.setProperty('pressScale',True)
         self.send_button.setMinimumHeight(34)
         self.send_button.clicked.connect(self._send)
-        # The WAN form has additional receive-code fields. Keep its natural
-        # minimum height and scroll on short screens instead of letting Qt
-        # resolve impossible fixed heights by overlapping adjacent controls.
-        self.send_scroll=QScrollArea(self);self.send_scroll.setObjectName('lanSendScroll')
+        # Keep the device heading, file queue and send button outside the
+        # receive-code form's scrollable content.
+        self.send_scroll=QScrollArea(self.send_column);self.send_scroll.setObjectName('lanSendScroll')
         self.send_scroll.setVerticalScrollBar(_TransferScrollBar(self.send_scroll))
         self.send_scroll.setFrameShape(QFrame.Shape.NoFrame);self.send_scroll.setWidgetResizable(True)
         self.send_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        send.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
-        left.addWidget(self.send_column,1)
-        self.send_scroll.setWidget(self.left_content);left_outer.addWidget(self.send_scroll,1)
+        self.send_scroll.setMinimumHeight(36);self.send_scroll.setWidget(self.left_content)
         self.left_content.setAutoFillBackground(False);self.send_scroll.viewport().setAutoFillBackground(False)
-        left_outer.addWidget(self.send_button)
+        send.addWidget(self.send_scroll,1)
+        left.addWidget(self.send_column,1)
+        left.addWidget(self.send_button)
 
         self.activity_column = QFrame(self); self.activity_column.setObjectName('lanActivityColumn')
-        self._fixed_activity_cards=sys.platform=='darwin'
         self.activity_column.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Expanding)
         activity = QVBoxLayout(self.activity_column); activity.setContentsMargins(0,0,0,0); activity.setSpacing(WORKBENCH_GAP_PX)
         self.tasks_card=_TransferSurface(self.activity_column,self,'workbench');self.tasks_card.setObjectName('lanWorkbenchCard')
@@ -1248,20 +1251,17 @@ class LanPanel(QFrame):
         self.transfers_layout = QVBoxLayout(self.transfers_body)
         self.transfers_layout.setContentsMargins(3,3,3,3); self.transfers_layout.setSpacing(10)
         self.transfers_layout.addStretch(1)
-        self.transfers_body.setMinimumHeight(76)
-        self.active_rows_scroll=None
-        if self._fixed_activity_cards:
-            self.active_rows_scroll=QScrollArea(self.tasks_card)
-            self.active_rows_scroll.setObjectName('lanActiveRowsScroll')
-            self.active_rows_scroll.setFrameShape(QFrame.NoFrame)
-            self.active_rows_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            self.active_rows_scroll.setVerticalScrollBar(_TransferScrollBar(self.active_rows_scroll))
-            self.active_rows_scroll.setWidgetResizable(True)
-            self.active_rows_scroll.setFixedHeight(76)
-            self.active_rows_scroll.setWidget(self.transfers_body)
-            self.transfers_body.setAutoFillBackground(False)
-            self.transfers_layout.setSizeConstraint(QLayout.SetMinimumSize)
-        tasks.addWidget(self.active_rows_scroll if self._fixed_activity_cards else self.transfers_body,1)
+        self.transfers_layout.setSizeConstraint(QLayout.SetMinimumSize)
+        self.active_rows_scroll=QScrollArea(self.tasks_card)
+        self.active_rows_scroll.setObjectName('lanActiveRowsScroll')
+        self.active_rows_scroll.setFrameShape(QFrame.NoFrame)
+        self.active_rows_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.active_rows_scroll.setVerticalScrollBar(_TransferScrollBar(self.active_rows_scroll))
+        self.active_rows_scroll.setWidgetResizable(True)
+        self.active_rows_scroll.setFixedHeight(76)
+        self.active_rows_scroll.setWidget(self.transfers_body)
+        self.transfers_body.setAutoFillBackground(False)
+        tasks.addWidget(self.active_rows_scroll,1)
         self.transfers_empty = _label('目前没有正在进行的传输', self.transfers_body, muted=True)
         self.transfers_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.transfers_empty.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding)
@@ -1325,22 +1325,7 @@ class LanPanel(QFrame):
         self.open_destination.clicked.connect(self._open_destination);destination.addWidget(self.open_destination)
         self.choose_destination = _button('更改位置', self); self.choose_destination.clicked.connect(self._choose_destination)
         destination.addWidget(self.choose_destination)
-        # Preserve the natural minimum of both right-hand sections on short
-        # logical screens. Otherwise Qt compresses the layout past its fixed
-        # children and overlays history, headings and the destination field.
-        self.activity_scroll=QScrollArea(self);self.activity_scroll.setObjectName('lanActivityScroll')
-        self.activity_scroll.setVerticalScrollBar(_TransferScrollBar(self.activity_scroll))
-        self.activity_scroll.setFrameShape(QFrame.Shape.NoFrame);self.activity_scroll.setWidgetResizable(True)
-        self.activity_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        if self._fixed_activity_cards:
-            self.activity_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-            self.activity_scroll.setWidgetResizable(False)
-            self.activity_scroll.setProperty('scrollEdgeBlur',False)
-            self.activity_column.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Ignored)
-            activity.setSizeConstraint(QLayout.SetNoConstraint)
-        else:activity.setSizeConstraint(QLayout.SetMinimumSize)
-        self.activity_scroll.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Expanding)
-        self.activity_scroll.setWidget(self.activity_column);columns.addWidget(self.activity_scroll,1)
+        columns.addWidget(self.activity_column,1)
         layout.addLayout(columns, 1)
         layout.addWidget(self.destination_bar)
         self.status_label = _StatusLabel('', self)
@@ -1356,18 +1341,17 @@ class LanPanel(QFrame):
         self._activity_fit_timer=QTimer(self);self._activity_fit_timer.setSingleShot(True)
         self._activity_fit_timer.timeout.connect(self._fit_activity)
         self.tasks_card.installEventFilter(self)
-        if self._fixed_activity_cards:self.activity_scroll.viewport().installEventFilter(self)
+        self.activity_column.installEventFilter(self)
         self._peers_changed(self.service.peers()); self.queue_paths([],replace=True); self.apply_theme(theme)
 
     def eventFilter(self,watched,event):
         if watched is self.tasks_card and event.type()==QEvent.LayoutRequest:self._activity_fit_timer.start(0)
-        if self._fixed_activity_cards and watched is self.activity_scroll.viewport() and event.type()==QEvent.Resize:
-            self._fit_activity()
+        if watched is self.activity_column and event.type()==QEvent.Resize:self._activity_fit_timer.start(0)
         return super().eventFilter(watched,event)
 
     def resizeEvent(self,event):
         super().resizeEvent(event)
-        if hasattr(self,'_activity_fit_timer'):self._fit_queue();self._fit_activity()
+        if hasattr(self,'_activity_fit_timer'):self._fit_queue();self._activity_fit_timer.start(0)
 
     def _fit_queue(self):
         queue=self.queue_column.layout();payload=self.queue_area.layout()
@@ -1386,30 +1370,16 @@ class LanPanel(QFrame):
         if self.queue_area.minimumHeight()!=height or self.queue_area.maximumHeight()!=height:self.queue_area.setFixedHeight(height)
 
     def _fit_activity(self):
-        if self._fixed_activity_cards:
-            rows=self.active_rows_scroll
-            viewport=self.activity_scroll.viewport()
-            if self.activity_column.size()!=viewport.size():self.activity_column.setFixedSize(viewport.size())
-            chrome=self.tasks_card.minimumSizeHint().height()-rows.minimumHeight()
-            room=viewport.height()-WORKBENCH_GAP_PX-self.history_card.minimumSizeHint().height()-chrome
-            active=sum(not row.get('finished') for row in self._rows.values())
-            # Reserve space from the outer viewport, never from the inner
-            # layout's current size hint. A history scroll or a wrapped offer
-            # can otherwise resize the two cards while the user scrolls.
-            target=76 if not active else max(104,round(viewport.height()*(.32 if active==1 else .48)))
-            height=max(76,min(room,target))
-            if rows.height()!=height:rows.setFixedHeight(height)
-            return
-        width=max(1,self.activity_scroll.viewport().width())
-        heights=[]
-        for card in (self.tasks_card,self.history_card):
-            inner=card.layout();inner.activate();wrapped=inner.totalHeightForWidth(width) if inner.hasHeightForWidth() else -1
-            height=max(card.minimumSizeHint().height(),wrapped)
-            if card.minimumHeight()!=height:card.setMinimumHeight(height)
-            heights.append(height)
-        required=sum(heights)+WORKBENCH_GAP_PX
-        if self.activity_column.minimumHeight()!=required:self.activity_column.setMinimumHeight(required)
-        self.activity_column.layout().activate()
+        rows=self.active_rows_scroll
+        height=self.activity_column.height()
+        chrome=self.tasks_card.minimumSizeHint().height()-rows.minimumHeight()
+        room=height-WORKBENCH_GAP_PX-self.history_card.minimumSizeHint().height()-chrome
+        active=sum(not row.get('finished') for row in self._rows.values())
+        # The allocated space depends on the column and card headers.
+        # The lists' contents and scroll positions never size their cards.
+        target=76 if not active else max(104,round(height*(.32 if active==1 else .48)))
+        visible_height=max(40,min(room,target))
+        if rows.height()!=visible_height:rows.setFixedHeight(visible_height)
 
     def set_paths_provider(self, callback): self._paths_provider = callback
 
@@ -1649,7 +1619,7 @@ class LanPanel(QFrame):
             QFrame#lanDropZone QLabel#lanDropTitle {{ font-size:12px; font-weight:500; color:{color}; }}
             QFrame#lanDropZone QLabel#lanDropHint {{ font-size:11px; color:{muted}; }}
             QFrame#lanSendCode {{ background:transparent; border:0; }}
-            QFrame#lanPanel QPushButton#lanSendCodeValue {{ color:{c['on_action'] if self._wan else accent}; font-size:16px; font-weight:400; font-family:{font_css_stack(technical=True)}; }}
+            QFrame#lanPanel QPushButton#lanSendCodeValue {{ color:{accent}; font-size:16px; font-weight:400; font-family:{font_css_stack(technical=True)}; }}
             QFrame#lanPanel QPushButton#lanSendCodeValue:disabled {{ color:{muted}; }}
             QFrame#lanPanel QPushButton {{ color:{color}; background:transparent; border:0; padding:5px 13px; font-size:12px; }}
             QFrame#lanPanel QPushButton#lanTextButton {{ color:{muted}; background:transparent; border:0; padding:2px 4px; min-height:18px; }}
@@ -1699,8 +1669,8 @@ class LanPanel(QFrame):
             QFrame#lanPanel QLabel#lanHistoryState {{font-size:10px;}}
             QFrame#lanPanel QPushButton, QFrame#lanPanel QComboBox {{font-size:12px;}}
             QFrame#lanPanel QLineEdit {{font-size:11px;}}
-            QScrollArea#lanSendScroll, QScrollArea#lanActivityScroll, QScrollArea#lanQueueScroll, QScrollArea#lanHistoryScroll, QScrollArea#lanActiveRowsScroll {{background:transparent;border:0;}}
-            QScrollArea#lanSendScroll > QWidget, QScrollArea#lanActivityScroll > QWidget {{background:transparent;}}
+            QScrollArea#lanSendScroll, QScrollArea#lanQueueScroll, QScrollArea#lanHistoryScroll, QScrollArea#lanActiveRowsScroll {{background:transparent;border:0;}}
+            QScrollArea#lanSendScroll > QWidget {{background:transparent;}}
             QScrollArea#lanQueueScroll > QWidget > QWidget, QScrollArea#lanHistoryScroll > QWidget > QWidget,
             QScrollArea#lanActiveRowsScroll > QWidget, QScrollArea#lanActiveRowsScroll > QWidget > QWidget {{background:transparent;}}
             QScrollBar:vertical {{background:transparent;width:6px;margin:2px 0;}}
@@ -1820,16 +1790,22 @@ class LanPanel(QFrame):
             paths, _ = QFileDialog.getOpenFileNames(self, '选择要发送的文件')
         if not paths: return
         try:
-            identifier = self.service.send(peer, paths)
+            identifier = self._send_files(peer,paths)
             if self._wan:self.peer_code_input.clear()
             self._set_history_context(identifier, paths)
             self.queue_paths([],replace=True)
         except (ValueError, OSError) as error: self.status_label.setText(str(error))
 
+    def _send_files(self,peer_id,paths):
+        authorizer=getattr(self.service,'account_authorizer',None)
+        if not self._wan and authorizer is not None and authorizer.known_peer(peer_id):
+            return self.service.send(peer_id,paths,account_only=True)
+        return self.service.send(peer_id,paths)
+
     def send_paths(self, peer_id, paths):
         """Overview/context-menu entry can send selected files and folders."""
         try:
-            identifier = self.service.send(peer_id, paths)
+            identifier = self._send_files(peer_id,paths)
             self._set_history_context(identifier, paths)
             return identifier
         except (ValueError, OSError) as error: self.status_label.setText(str(error)); return ''
@@ -1875,12 +1851,10 @@ class LanPanel(QFrame):
         row=self._rows.get(identifier)
         if row is None:return
         if row.get('finished'):
-            if not self._fixed_activity_cards:self.activity_scroll.ensureWidgetVisible(self.history_card,8,8)
             return
         rows=sorted((value for value in self._rows.values() if not value.get('finished')),key=lambda value:-value['sequence'])
         self._row_page=rows.index(row)//2;self._refresh_transfer_pages()
-        scroll=self.active_rows_scroll if self._fixed_activity_cards else self.activity_scroll
-        scroll.ensureWidgetVisible(row['frame'],8,8)
+        self.active_rows_scroll.ensureWidgetVisible(row['frame'],8,8)
 
     def _refresh_transfer_pages(self):
         # Terminal transfers belong in history; they never reserve active slots.
@@ -1902,6 +1876,7 @@ class LanPanel(QFrame):
         self.page_label.setText(f'{self._row_page+1} / {pages}')
         self.previous_page.setEnabled(self._row_page > 0)
         self.next_page.setEnabled(self._row_page < pages - 1)
+        self._activity_fit_timer.start(0)
 
     def _offer(self, offer):
         self.show_offer(offer)
@@ -1927,7 +1902,8 @@ class LanPanel(QFrame):
         row['icon'].set_source('',row['history_name'])
         names = '、'.join(str(name) for name in offer.get('names', [])[:3])
         if len(offer.get('names', [])) > 3: names += ' 等'
-        confirmation=str(offer.get('device_code') or offer.get('code') or '').strip()
+        confirmation='' if not self._wan and offer.get('account_device') else str(
+            offer.get('device_code') or offer.get('code') or '').strip()
         code_label='设备码' if self._wan else '确认码'
         row['detail'].setText(f"{names} · {_size(offer['total'])}"+(f" · {code_label} {confirmation}" if confirmation else ''))
         row['heading'].hide(); row['detail'].hide(); row['bar'].hide()
@@ -2021,6 +1997,14 @@ class LanPanel(QFrame):
     def _progress(self, data):
         identifier = data['id']; row = self._row(identifier, data.get('peer', ''), data['direction'])
         state = data['state']; now = time.monotonic(); received = data.get('received', 0); total = data.get('total', 0)
+        if not self._wan and data['direction']=='send':
+            code=str(data.get('code') or '') if state=='waiting' and not data.get('account_device') else ''
+            if row.get('send_confirmation_code','')!=code:
+                row['send_confirmation_code']=code
+                pending=max((item for item in self._rows.values() if item.get('send_confirmation_code')),
+                            key=lambda item:item['sequence'],default=None)
+                self.send_code_value.setText(' '.join(pending['send_confirmation_code']) if pending else '—')
+                self.send_code.setVisible(pending is not None)
         if data['direction']=='receive' and (state in ('connecting','transferring','reconnecting') or data.get('accepted')):
             self._offers.pop(identifier,None)
             if row.get('extra'):
@@ -2059,9 +2043,11 @@ class LanPanel(QFrame):
             row['detail'].setText(f'{_size(received)} / {_size(total)} · ' + (f'{_size(speed)}/s' if speed else '计算速度…')+' · '+eta+transport)
             if data.get('route_measurements'):row['detail'].setToolTip(_transport_hint(data))
         elif state == 'waiting':
-            if not self._wan:self.send_code_value.setText(' '.join(str(data.get('code',''))) or '—')
             row['bar'].setRange(0, 0)
-            row['detail'].setText('等待接收方确认' if self._wan else f"等待接收方确认 · 确认码 {data.get('code', '')}")
+            detail='已验证同账号，正在连接…' if data.get('account_device') else '等待接收方确认'
+            if not self._wan and row.get('send_confirmation_code'):
+                detail+=' · 确认码 '+row['send_confirmation_code']
+            row['detail'].setText(detail)
         elif state=='connecting':
             row['bar'].setRange(0,0);row['detail'].setText({'relay':'正在尝试中继连接…','cloud':'正在连接云端传输…'}.get(data.get('route'),'正在建立 P2P 直连…'))
         elif state=='preparing':
@@ -2095,7 +2081,7 @@ class LanPanel(QFrame):
             self._refresh_transfer_pages()
         if state=='error':self.status_label.setText(str(data.get('message') or '传输失败，请重试。')[:600])
         elif state not in ('interrupted',):self.status_label.clear()
-        self._fit_activity()
+        if not self._activity_fit_timer.isActive():self._activity_fit_timer.start(0)
 
     def _completed(self, result):
         paths=list(result.get('paths') or [])
@@ -2182,7 +2168,8 @@ class LanDialog(QDialog):
         else:super().reject()
 
     def __init__(self, service, settings, parent=None):
-        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        from window_chrome import utility_window_flags
+        super().__init__(parent,utility_window_flags(Qt.WindowType.Dialog|Qt.WindowType.FramelessWindowHint))
         self._settings=settings;self._panels={};self._theme=settings.theme
         self._close_prompt=None;self._closing_confirmed=False;self._navigate_after_close=None
         self.finished.connect(self._finish_navigation)
@@ -2219,7 +2206,8 @@ class LanDialog(QDialog):
         title_row.addStretch(1)
         content.addWidget(self.title_bar)
         from ui_transitions import SelectionSurface
-        self.mode_segment=SelectionSurface(self.card,radius=18);self.mode_segment.setObjectName('transferModeGroup')
+        self.mode_segment=SelectionSurface(self.card,radius=18,slide_duration_ms=TRANSFER_MODE_SLIDE_MS)
+        self.mode_segment.setObjectName('transferModeGroup')
         self.mode_segment.set_surface_background('card','card',20,stroke_role='border')
         mode_row=QHBoxLayout(self.mode_segment);mode_row.setContentsMargins(*(SEGMENT_INSET_PX,)*4);mode_row.setSpacing(4)
         self.mode_group=QButtonGroup(self);self.mode_group.setExclusive(True);self.mode_buttons={}
@@ -2296,25 +2284,30 @@ class LanDialog(QDialog):
             self.close_cancel_button=cancel;self.close_confirm_button=confirm;self._close_prompt=prompt
         self._close_prompt.show();self._close_prompt.raise_();self._close_prompt.activateWindow()
 
+    def prepare_panel(self, service):
+        """Prepare a transfer mode without switching the visible page."""
+        if service not in self._panels:
+            panel = LanPanel(service, self.panel_stack, theme=self._theme,
+                             settings=self._settings, metadata_cache=self.file_metadata)
+            panel.lan_recommended.connect(self.lan_recommended)
+            panel.send_started.connect(self.send_started)
+            if getattr(service, 'mode', 'lan') == 'wan':
+                service.identity_changed.connect(self._update_ready)
+            for widget in (panel, *panel.findChildren(QWidget)):
+                widget.setAcceptDrops(True)
+            self.panel_stack.addWidget(panel)
+            self._panels[service] = panel
+        return self._panels[service]
+
     def set_service(self,service):
         """Swap only the content, keeping one native surface and shadow alive."""
         if self.panel.service is service:return self.panel
         queued=list(self.panel._queued_paths)
         try:
-            if service not in self._panels:
-                panel=LanPanel(service,self.panel_stack,theme=self._theme,settings=self._settings,metadata_cache=self.file_metadata)
-                panel.lan_recommended.connect(self.lan_recommended)
-                panel.send_started.connect(self.send_started)
-                self._panels[service]=panel;self.panel_stack.addWidget(panel)
-                if getattr(service,'mode','lan')=='wan':service.identity_changed.connect(self._update_ready)
-                for widget in (panel,*panel.findChildren(QWidget)):widget.setAcceptDrops(True)
-            self.panel=self._panels[service];self._wan=getattr(service,'mode','lan')=='wan'
+            self.panel=self.prepare_panel(service);self._wan=getattr(service,'mode','lan')=='wan'
             self.panel.queue_paths(queued,replace=True)
             self.mode_buttons['wan' if self._wan else 'lan'].setChecked(True)
-            if not hasattr(self,'_page_fade'):
-                from ui_transitions import SnapshotFade
-                self._page_fade=SnapshotFade(self.panel_stack)
-            self._page_fade.change(lambda:self.panel_stack.setCurrentWidget(self.panel))
+            self.panel_stack.setCurrentWidget(self.panel)
             title='远程传输' if self._wan else '局域网互传'
             self.title_label.setText('文件互传');self.setWindowTitle('FlickDock · 文件互传')
             self.close_button.setAccessibleName('关闭'+title+'窗口')
@@ -2323,7 +2316,6 @@ class LanDialog(QDialog):
                 QTimer.singleShot(0, self, lambda s=service: s.check_code() if callable(getattr(s,'check_code',None)) else None)
         finally:
             self._update_ready()
-            self.card.update();self.update()
         return self.panel
 
     def paintEvent(self,event):

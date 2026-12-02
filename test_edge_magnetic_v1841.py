@@ -88,15 +88,23 @@ class MagneticPreferenceTests(unittest.TestCase):
         self.assertIsNotNone(self.visual.target_at(self.point('top')));self.assertIsNone(self.visual.target_at(self.point('right')))
         value['enabled']=False;self.visual.configure_regions(value)
         self.assertIsNone(self.visual.target_at(self.point('left')))
-    def test_editor_toggles_diagram_and_preserves_each_edge(self):
+    def test_editor_diagram_selects_edge_settings_without_toggling_them(self):
         editor=MagneticEditor(self.store)
         try:
-            editor.diagram.buttons['top'].click()
-            self.assertTrue(editor.rows()['top']['enabled']);self.assertEqual(editor.selected,'top')
+            baseline=editor.values()
+            for edge,enabled in (('left',True),('top',False),('top',False),('left',True),('top',False)):
+                editor.diagram.buttons[edge].click()
+                self.assertEqual(editor.selected,edge)
+                self.assertEqual(editor.edge_toggle.isChecked(),enabled)
+                self.assertTrue(editor.edge_buttons[edge].isChecked())
+                self.assertEqual(editor.values(),baseline)
+            editor.edge_toggle.click()
+            self.assertTrue(editor.rows()['top']['enabled'])
             editor.controls['width'].setValue(120);editor.controls['position'].setValue(23)
-            editor.select('left');self.assertEqual(editor.controls['width'].value(),80)
-            editor.select('top');self.assertEqual(editor.controls['width'].value(),120)
+            editor.diagram.buttons['left'].click();self.assertEqual(editor.controls['width'].value(),80)
+            editor.diagram.buttons['top'].click();self.assertEqual(editor.controls['width'].value(),120)
             self.assertEqual(editor.controls['position'].value(),23)
+            self.assertTrue(editor.edge_toggle.isChecked())
             editor.toggle.setChecked(False);self.assertFalse(editor.values()['enabled'])
         finally:editor.deleteLater();flush()
     def test_dialog_commits_magnetic_edits_live(self):
@@ -125,7 +133,7 @@ class MagneticPreferenceTests(unittest.TestCase):
             values=display_values(self.store,screen)
             rect=trigger_rect(screen.geometry(),values['dock_edge'],values['dock_position'],values['dock_length'],values['dock_thickness'])
             self.assertEqual(rect.height(),screen.geometry().height())
-            row.diagram.buttons['top'].click();self.assertEqual(row.edge.currentData(),'top')
+            row.diagram.buttons['top'].click();self.assertEqual(row.selected,'top')
             values=display_values(self.store,screen,dict(display_triggers=editor.profiles()))
             rect=trigger_rect(screen.geometry(),values['dock_edge'],values['dock_position'],values['dock_length'],values['dock_thickness'])
             self.assertEqual(rect.width(),screen.geometry().width())

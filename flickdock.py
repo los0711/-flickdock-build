@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import logging
 
 if __name__=='__main__' and '--edge-icon' in sys.argv:
     from edge_native_icons import helper_main
@@ -111,8 +112,6 @@ class ShelfManager:
         self.cocoa_smoke = bool(cocoa_smoke)
         self.motion = motion_enabled()
         self.settings = SettingsStore(BASE)
-        from display_frames import configure_power_monitor
-        configure_power_monitor(app)
         recorder=getattr(app,'_crash_diagnostics',None)
         if recorder is not None:recorder.configure(theme=self.settings.theme,motion=self.motion)
         if not self.cocoa_smoke and app.platformName() not in ('offscreen','minimal'):
@@ -239,6 +238,9 @@ class ShelfManager:
             enabled=not self.cocoa_smoke and self.app.platformName() not in ('offscreen','minimal'))
         self.lan = self.manual.lan
         self.wan = self.manual.wan
+        from shelf_direct import ShelfDirectDelivery
+        self.shelf_direct=ShelfDirectDelivery(self.sync,self.wan,self.lan)
+        self.sync.direct_delivery=self.shelf_direct
         self.lan_account = self.manual.authorizer
         self.lan.offer_received.connect(self._lan_offer)
         self.wan.peers_changed.connect(self._cloud_device_connections_changed)
@@ -270,8 +272,13 @@ class ShelfManager:
         self.pointer_paste.permission_changed.connect(self._refresh_paste_permission)
         self._applied_settings = dict(self.settings._data)
         self.settings.changed.connect(self.apply_settings)
-        QTimer.singleShot(0,self.warm_overview)
-        QTimer.singleShot(350,self.warm_overview)
+        from clipboard_history_runtime import ClipboardHistory
+        self.clipboard_history=ClipboardHistory(self,BASE,store=self.settings.clipboard_history_storage())
+        self.clipboard_history.set_enabled(self.settings.clipboard_history_enabled and not self.cocoa_smoke)
+        self._overview_warm_timer=QTimer(self.app)
+        self._overview_warm_timer.setSingleShot(True)
+        self._overview_warm_timer.timeout.connect(self.warm_overview)
+        self._overview_warm_timer.start(0)
         if not self.cocoa_smoke and not os.environ.get('PYTEST_CURRENT_TEST') and not os.environ.get('FLICKDOCK_NO_PREWARM'):
             QTimer.singleShot(1400,self.app,self._prewarm_next_utility)
         self.timer = QTimer(self.app)
@@ -281,7 +288,11 @@ class ShelfManager:
             self.timer.start(20)
         self.app.setQuitOnLastWindowClosed(False)
         if not self.cocoa_smoke and self.app.platformName() not in ('offscreen','minimal'):
+            if sys.platform=='darwin':
+                self.account.session_resume_finished.connect(self._present_mac_setup)
             QTimer.singleShot(0,self.account.resume)
+            if self.settings.live_editor_translation_enabled:
+                QTimer.singleShot(0,self.app,self._start_default_editor_translation)
         self.update_timer = QTimer(self.app)
         self.update_timer.timeout.connect(self.updates.check_automatically)
         # Development, release verification and offscreen tests never schedule
@@ -337,9 +348,15 @@ class ShelfManager:
         return (self.settings.clipboard_sync_enabled and self.settings.clipboard_notice_seen
                 and not self.cocoa_smoke and self.app.platformName() not in ('offscreen','minimal'))
 
+    def _clipboard_translation_active(self):
+        controller=getattr(self,'translation',None)
+        # Only the legacy clipboard-replacement workflow owns clipboard
+        # notices. Live editor translation only observes focused draft fields.
+        return bool(controller and controller.automatic)
+
     def _clipboard_notice_state(self,state):
         if self._quitting:return
-        if not self.settings.clipboard_success_notice or not self._clipboard_runtime_enabled():
+        if self._clipboard_translation_active() or not self.settings.clipboard_success_notice or not self._clipboard_runtime_enabled():
             if hasattr(self,'clipboard_notice'):self.clipboard_notice.supersede()
             return
         if not hasattr(self,'clipboard_notice'):
@@ -349,7 +366,7 @@ class ShelfManager:
         self.clipboard_notice.update_delivery(state,authoritative=True)
 
     def _clipboard_copy_repeated(self,state):
-        if self._quitting or not self._clipboard_runtime_enabled() or not self.settings.clipboard_success_notice:return
+        if self._quitting or self._clipboard_translation_active() or not self._clipboard_runtime_enabled() or not self.settings.clipboard_success_notice:return
         if not hasattr(self,'clipboard_notice'):
             from intake_notice import ClipboardNotice
             self.clipboard_notice=ClipboardNotice(self)
@@ -361,20 +378,41 @@ class ShelfManager:
         if dialog is not None and dialog.isVisible() and dialog._window_fade.pending is None:
             dialog.close();return
         if self.clipboard_presenter.state.get('permission_required'):
-            self.show_mac_permissions();return
+            self.open_mac_permission('clipboard');return
         if self.clipboard_preview_dialog is None:
             from clipboard_preview import ClipboardPreview
             self.clipboard_preview_dialog=ClipboardPreview(self)
         self.clipboard_preview_dialog.refresh();self.clipboard_preview_dialog.show()
         self.clipboard_preview_dialog.raise_();self.clipboard_preview_dialog.activateWindow()
 
-    def show_mac_permissions(self):
+    def _present_mac_setup(self):
+        if (self._quitting or self.cocoa_smoke or sys.platform!='darwin'
+                or not native_input_available() or not getattr(sys,'frozen',False)
+                or not self.account.resume_complete):return
+        from mac_permissions import setup_needed
+        if setup_needed(self.settings.base):self.show_mac_permissions()
+
+    def _mac_permissions(self):
         if self._quitting or sys.platform!='darwin' or not native_input_available():return
         from mac_permissions_ui import MacPermissionsDialog
         if getattr(self,'mac_permissions_dialog',None) is None:
             self.mac_permissions_dialog=MacPermissionsDialog(self,self.settings_dialog if self.settings_open() else self.shelf)
-        self._center_dialog(self.mac_permissions_dialog);self.mac_permissions_dialog.show()
-        self.mac_permissions_dialog.raise_();self.mac_permissions_dialog.activateWindow()
+        return self.mac_permissions_dialog
+
+    def open_mac_permission(self, kind):
+        dialog=self._mac_permissions()
+        if dialog is not None:dialog.request(kind, direct=True)
+
+    def show_mac_permissions(self):
+        dialog=self._mac_permissions()
+        if dialog is None or dialog.awaiting_system:return
+        if not dialog.isVisible():
+            dialog.show()
+            self._center_dialog(dialog)
+        dialog.bring_to_front()
+        from mac_permissions import mark_setup_shown
+        try:mark_setup_shown(self.settings.base)
+        except OSError:logging.exception('Unable to save Mac permission onboarding state')
 
     def _present_clipboard_intro(self):
         if self.settings.clipboard_notice_seen:return False
@@ -398,7 +436,7 @@ class ShelfManager:
             try:self.settings.update(clipboard_sync_enabled=enabled,clipboard_notice_seen=True)
             except OSError:return
             intro.hide();self._clipboard_intro=None;intro.deleteLater()
-            if enabled and sys.platform=='darwin':QTimer.singleShot(0,self.show_mac_permissions)
+            if enabled and sys.platform=='darwin':QTimer.singleShot(0,self.app,self._present_mac_setup)
         intro.update_requested.connect(lambda:finish(True))
         intro.later_button.clicked.disconnect();intro.later_button.clicked.connect(lambda:finish(False))
         intro.dismissed.connect(lambda:finish(True))
@@ -529,9 +567,13 @@ class ShelfManager:
             self.account.device_name=current['name'];self._lan_identity(self.account.account)
 
     def _lan_offer(self,offer):
+        if 'shelf_intake' in offer:
+            self.shelf_direct.offer_lan(offer)
+            return
         if offer.get('account_device') is True and self.account.signed_in and offer.get('account_id')==self.account.account['id']:
             try:
                 if self.lan.accept(offer['id'],self.settings.lan_receive_dir):self.lan_receive_notice.begin(offer)
+                else:self.lan.reject(offer['id'])
             except (OSError,ValueError) as error:
                 self.lan.reject(offer['id']);self.lan.status_changed.emit('同账号局域网文件未能接收：'+str(error))
             return
@@ -539,6 +581,9 @@ class ShelfManager:
         self.lan_dialog.panel.show_offer(offer)
 
     def _wan_offer(self,offer):
+        if 'shelf_intake' in offer:
+            self.shelf_direct.offer(offer)
+            return
         if (offer.get('account_device') is True and self.account.signed_in
                 and offer.get('account_id')==self.account.account['id']
                 and self.wan._bound_identity==(self.account.device_id,self.account.api.token)):
@@ -584,31 +629,36 @@ class ShelfManager:
             self._create_shelf({})
         self.active_shelf.show_transient()
 
-    def show_docked(self):
+    def show_docked(self,*,file_drag=False):
         from display_triggers import trigger_active
         if not trigger_active(self.edge.values()):return
         if self.settings_open():self.settings_edge_hint.show_hint();return
         if self._dock_preview_values is not None or confirmation_active(self.shelf): return
         if self.active_shelf is None or not self.active_shelf.has_files():
             self.active_shelf = next((s for s in self.shelves if s.has_files()), self.shelves[0])
-        self.active_shelf.reveal_from_dock(expanded=self.settings.trigger_view=='expanded')
+        self.active_shelf.reveal_from_dock(expanded=self.settings.trigger_view=='expanded',file_drag=file_drag)
 
     def warm_overview(self):
         if self._quitting:return
         shelf=self.shelf
         if shelf.popup is None and not getattr(shelf,'expanded',False):
-            if self._shelf_uses_frame_budget():return
+            if self._utility_prewarm_blocked():
+                # Startup, a clipboard popup, or a quick edge reveal can
+                # occupy the entire original one-shot warm-up window.
+                self._overview_warm_timer.start(450)
+                return
             # Pre-construct the overview container before the user's first expand click.
             shelf.popup=ContentsPopup(shelf)
             shelf.popup.hide()
             target=shelf._expansion_rect(shelf.visual_geometry())
             shelf.popup.resize(target.width()-28,target.height()-27)
             shelf.popup.prepare_open_layout()
+            shelf.popup.reset_for_open()
             shelf.popup.prepare_transition()
 
     def _prewarm_next_utility(self,step=0):
         if self._quitting:return
-        if self._shelf_uses_frame_budget():
+        if self._utility_prewarm_blocked():
             QTimer.singleShot(500,self.app,lambda:self._prewarm_next_utility(step))
             return
         try:
@@ -625,21 +675,14 @@ class ShelfManager:
                 dialog.hide()
                 self.lan_dialog=self.wan_dialog=dialog
             elif step==2 and self.lan_dialog is not None and self.wan not in self.lan_dialog._panels:
-                from lan_panel import LanPanel
-                panel=LanPanel(self.wan,self.lan_dialog.panel_stack,theme=self.lan_dialog._theme,settings=self.settings,metadata_cache=self.lan_dialog.file_metadata)
-                panel.lan_recommended.connect(self.lan_dialog.lan_recommended)
-                panel.send_started.connect(self.lan_dialog.send_started)
-                self.lan_dialog._panels[self.wan]=panel;self.lan_dialog.panel_stack.addWidget(panel)
-                self.wan.identity_changed.connect(self.lan_dialog._update_ready)
-                for widget in (panel,*panel.findChildren(QWidget)):widget.setAcceptDrops(True)
+                self.lan_dialog.prepare_panel(self.wan)
             elif step==3 and self.translator_dialog is None:
-                from translator_panel import TranslatorDialog
-                self.translator_dialog=TranslatorDialog(self);self.translator_dialog.hide()
+                self._ensure_translator_dialog().hide()
             elif step==4 and self.video_dialog is None:
                 from video_panel import VideoDialog
                 self.video_dialog=VideoDialog(self,self.video_controller);self.video_dialog.hide()
         except Exception:
-            pass
+            logging.getLogger(__name__).exception('Utility prewarm failed at step %s', step)
         if step<4 and not self._quitting:
             QTimer.singleShot(650,self.app,lambda s=step+1:self._prewarm_next_utility(s))
 
@@ -734,19 +777,37 @@ class ShelfManager:
         if self._dock_preview_values is not None:self._dock_preview_values['trigger_visible']=target
         self._refresh_trigger_region_action();self._position_edges();self.update_handles()
 
-    def _shelf_uses_frame_budget(self):
+    def _shelf_uses_frame_budget(self,*,include_utility=True):
         shelf=self.shelf
+        if include_utility:
+            from display_frames import has_active_window_frames
+            if has_active_window_frames():return True
         return shelf.isVisible() and (shelf.content_transition_active()
             or time.monotonic()-shelf.last_activity<.55
             or any(zone.icon._hovered for zone in shelf.zones.values()))
 
+    def _utility_prewarm_blocked(self):
+        # Constructing a complete hidden dialog can consume hundreds of ms in
+        # one GUI turn. A static editor or a scrollbar between wheel events
+        # still needs to respond immediately to the next input.
+        if self._shelf_uses_frame_budget():
+            return True
+        if QApplication.activePopupWidget() or QApplication.activeModalWidget():
+            return True
+        if self.shelf.isVisible() and (self.shelf.expanded or self.shelf.underMouse()):
+            return True
+        live = self.translator_dialog.live_editor_translation if self.translator_dialog else None
+        windows = (self.settings_dialog, self.lan_dialog, self.video_dialog, self.translator_dialog,
+                   self.clipboard_preview_dialog, self.clipboard_history.panel, live.card if live else None)
+        return any(window is not None and window.isVisible() and not window.isMinimized() for window in windows)
+
     def warm_heavy_ui(self,step=0):
         """Warm one dependency per quiet turn, away from the first hover."""
         if self._quitting:return
-        if self._shelf_uses_frame_budget():
+        if self._utility_prewarm_blocked():
             QTimer.singleShot(500,self.app,lambda:self.warm_heavy_ui(step))
             return
-        modules=('video_dialog','lan_panel','account_panel','transfer_workbench',
+        modules=('video_panel','lan_panel','account_panel','transfer_workbench',
                  'media_preview','settings_navigation','clipboard_preview')
         if step<len(modules):
             import importlib
@@ -802,13 +863,11 @@ class ShelfManager:
         self.account_panel.set_sync_status(self._sync_status)
         self._refresh_account_cloud_heading()
         self._center_dialog(self.settings_dialog)
+        if category is not None or not self.settings_dialog.isVisible() or self.settings_dialog.isMinimized():
+            self.settings_dialog.select_category(category or '常规',animate=False)
         if self.settings_dialog.isMinimized():self.settings_dialog.showNormal()
         self.settings_dialog.show()
         self.update_handles()
-        QTimer.singleShot(0,self.settings_dialog,lambda:self.settings_dialog.select_category(category or '常规'))
-        # Reopening settings starts at the top instead of the section the
-        # previous visit left scrolled to.
-        QTimer.singleShot(0,self.settings_dialog,lambda:self.settings_dialog.scroll.verticalScrollBar().setValue(0))
         problem = self.shortcut_error or self.startup_error
         if problem:
             self.settings_dialog.error_label.setText(problem)
@@ -844,13 +903,23 @@ class ShelfManager:
         self.shelf._release_reveal_level()
         self.video_dialog.refresh();self._center_dialog(self.video_dialog);self.video_dialog.show();self.video_dialog.raise_();self.video_dialog.activateWindow()
 
+    def _start_default_editor_translation(self):
+        if not self._quitting and self.settings.live_editor_translation_enabled:
+            self._ensure_translator_dialog()
+
+    def _ensure_translator_dialog(self):
+        if self.translator_dialog is None:
+            from translator_panel import TranslatorDialog
+            self.translator_dialog=TranslatorDialog(self)
+            if not self.cocoa_smoke and self.app.platformName() not in ('offscreen','minimal'):
+                self.translator_dialog.resume_editor_translation()
+        return self.translator_dialog
+
     def show_translator_dialog(self,*,text=None,target=None):
         self._note_ui('translator.open')
         self._remember_overview_position()
-        from translator_panel import TranslatorDialog
-        if self.translator_dialog is None:self.translator_dialog=TranslatorDialog(self)
+        dialog=self._ensure_translator_dialog()
         self.shelf._release_reveal_level()
-        dialog=self.translator_dialog
         if not dialog.isVisible():self._center_dialog(dialog)
         if dialog.isMinimized():dialog.showNormal()
         elif not dialog.isVisible():dialog.show()
@@ -918,16 +987,10 @@ class ShelfManager:
 
     def _prewarm_transfer_other(self,dialog,service):
         if self._quitting or dialog is None or service in dialog._panels:return
-        try:
-            from lan_panel import LanPanel
-            panel=LanPanel(service,dialog.panel_stack,theme=dialog._theme,settings=self.settings,metadata_cache=dialog.file_metadata)
-            panel.lan_recommended.connect(dialog.lan_recommended)
-            panel.send_started.connect(dialog.send_started)
-            dialog._panels[service]=panel;dialog.panel_stack.addWidget(panel)
-            if getattr(service,'mode','lan')=='wan':service.identity_changed.connect(dialog._update_ready)
-            for widget in (panel,*panel.findChildren(QWidget)):widget.setAcceptDrops(True)
-        except Exception:
-            pass
+        if self._shelf_uses_frame_budget():
+            QTimer.singleShot(500,dialog,lambda:self._prewarm_transfer_other(dialog,service))
+            return
+        dialog.prepare_panel(service)
 
     def _use_recommended_lan(self,paths,identifier):
         previous=self.lan_dialog.panel if self.lan_dialog else None
@@ -1047,6 +1110,8 @@ class ShelfManager:
         if 'magnetic_edges' in changed:
             self.edge_file_drag.cancel()
             self.edge_absorb.configure_regions(self.settings.magnetic_edges)
+        if 'clipboard_history_enabled' in changed:
+            self.clipboard_history.set_enabled(self.settings.clipboard_history_enabled and not self.cocoa_smoke)
         if changed & {'clipboard_sync_enabled','clipboard_notice_seen'}:
             self.clipboard_sync.set_enabled(self._clipboard_runtime_enabled())
             if not self._clipboard_runtime_enabled() and hasattr(self,'clipboard_notice'):self.clipboard_notice.supersede()
@@ -1293,6 +1358,9 @@ class ShelfManager:
                 self.shelf.isVisible() and self.shelf.visible_state != 'hiding'):
             return
         self._content_gesture_at=None
+        if (sys.platform=='darwin' and getattr(self,'edge_absorb',None) is not None
+                and (self._magnetic_preempts_shake(position) or self._magnetic_preempts_shake(QCursor.pos()))):
+            return
         shelf = self.active_shelf or self.shelves[0]
         # A surface that is still fading out (or stranded in that state) must
         # be gone before the drag reveal lands; otherwise the new popup is
@@ -1344,16 +1412,21 @@ class ShelfManager:
     def _magnetic_allowed(self):
         return not self._quitting and not self.outgoing_drag and not self.settings_open()
 
+    def _magnetic_preempts_shake(self,position):
+        # Finder's real drag may acquire the shake MIME probe during a quick
+        # reversal near the edge. Leave that band to the native file target.
+        return (sys.platform=='darwin' and self.drag_gate.file_content is not False
+                and self.edge_absorb.armed(position))
+
     def _magnetic_preview_regions(self):
         return tuple(shelf.visual_geometry() for shelf in self.shelves if shelf.isVisible() and not shelf.expanded)
 
     def _magnetic_hover(self,position):
-        from display_triggers import trigger_active
-        if self.edge_suppressed:return
+        if self.shelf.isVisible() and self.shelf.visible_state!='hiding':return
         for edge in self.edges.values():
-            if trigger_active(edge.values()) and edge.file_preview_region().contains(position):
+            if edge.can_reveal_at(position):
                 self.edge=edge
-                if not self.shelf.isVisible() or self.shelf.visible_state=='hiding':self.show_docked()
+                self.show_docked(file_drag=True)
                 break
 
     def _magnetic_preview_drop(self,mime,position):
@@ -1382,40 +1455,48 @@ class ShelfManager:
                 or bool(self.lan_dialog and self.lan_dialog.isVisible()) or bool(self.wan_dialog and self.wan_dialog.isVisible())
                 or bool(self.video_dialog and self.video_dialog.isVisible()))
         now=time.monotonic(); pos=QCursor.pos()
+        if sys.platform=='darwin':
+            from dock_geometry import cocoa_screen_pointer
+            pos=cocoa_screen_pointer(pos)
         self._refresh_fullscreen_edges(now)
-        self.translation.reconcile_pointer(pos, mouse_buttons_mask())
+        mask=mouse_buttons_mask()
+        down=bool(mask&1)
+        self.translation.reconcile_pointer(pos,mask)
         # Cocoa may move a preallocated tool surface beneath a stationary
         # pointer without delivering Enter/Move to its children. Reconcile on
-        # the existing native input tick, including while a drag is active.
-        for shelf in self.shelves:
-            if shelf.isVisible() and not shelf.expanded:
-                shelf.zones['permanent']._reconcile_card_hover()
+        # the existing native input tick. Native drop events own drag feedback.
+        if sys.platform=='darwin' and not down:
+            for shelf in self.shelves:
+                if shelf.isVisible() and not shelf.expanded:
+                    shelf.zones['permanent']._reconcile_card_hover(pos)
         for edge in getattr(self,'edges',{}).values():
             if edge.values()['enabled'] and edge.display.geometry().contains(pos):self.edge=edge;break
-        self.drop_bridge.sync(self.shelf,dragging=bool(mouse_buttons_mask()&1))
+        self.drop_bridge.sync(self.shelf,dragging=down)
         if self.settings_open():
-            self.edge_file_drag.update_pointer(pos,bool(mouse_buttons_mask()&1),eligible=False)
+            self.clipboard_history.hide()
+            self.edge_file_drag.update_pointer(pos,down,eligible=False)
             if self._settings_prompt_active():
                 self.dock_preview.hide();self.settings_edge_hint.hide()
-                self.reset_drag_gesture();self.was_down=bool(mouse_buttons_mask()&1);return
+                self.reset_drag_gesture();self.was_down=down;return
             from display_triggers import trigger_active
             if trigger_active(self.edge.values()) and (self.edge.activation_region().contains(pos) or self.settings_edge_hint.contains_pointer(pos)):
                 if not self.settings_edge_hint.isVisible():self.settings_edge_hint.show_hint()
             else:self.settings_edge_hint.hide()
-            self.reset_drag_gesture();self.was_down=bool(mouse_buttons_mask()&1);return
+            self.reset_drag_gesture();self.was_down=down;return
         self.settings_edge_hint.hide()
         app_active=self.app.applicationState() == Qt.ApplicationState.ApplicationActive
         app_deactivated=self._app_was_active and not app_active
         self._app_was_active=app_active
         native=native_input_available()
-        mask=mouse_buttons_mask()
-        down=bool(mask&1); new_press=bool(mask&~self._button_mask); self._button_mask=mask
+        new_press=bool(mask&~self._button_mask); self._button_mask=mask
         # Pointer motion can expose the native edge destination; only its
         # real OLE/Cocoa file events may start the independent visual field.
         over_shelf=any(s.isVisible() and s.visual_geometry().contains(pos) for s in self.shelves)
         over_preview=any(rect.contains(pos) for rect in self._magnetic_preview_regions())
+        moving=native and down and native_window_move_active()
         self.edge_file_drag.update_pointer(pos,down,eligible=native and not self.outgoing_drag
-            and (not down or not native_window_move_active()) and (not over_shelf or over_preview))
+            and not moving and (not over_shelf or over_preview))
+        history_inside=self.clipboard_history.sync(self.shelf,pos)
 
         # Only the physical trigger strip can open the shelf. On macOS
         # activation_region() may span the space the system Dock reserves
@@ -1426,7 +1507,7 @@ class ShelfManager:
         if app_deactivated:
             retired=False
             for shelf in self.shelves:
-                if shelf is self.shelf and now<getattr(self,'_overview_return_until',0):continue
+                if shelf is self.shelf and (history_inside or now<getattr(self,'_overview_return_until',0)):continue
                 if (shelf.isVisible() and not shelf.pinned and not shelf.dragging
                         and not shelf.incoming_drop and not shelf._archive_choosing and not shelf.picker_hold_active(now)
                         and not shelf.rename_edit.isVisible()
@@ -1435,8 +1516,9 @@ class ShelfManager:
                                  and self.clipboard_preview_dialog.frameGeometry().contains(pos))):
                     shelf.hide_animated(explicit=True);retired=True;retired_shelves.add(shelf)
             if retired:self.update_handles()
-        if (self.edge.isVisible() and over_trigger
-                and not self.edge_suppressed and not self.shelf.isVisible()): self.show_docked()
+        if self.edge.can_reveal_at(pos) and not self.shelf.isVisible():
+            if down:self.show_docked(file_drag=True)
+            else:self.show_docked()
         for shelf in self.shelves:
             if not shelf.isVisible():
                 # A tool window can disappear independently while another
@@ -1469,7 +1551,8 @@ class ShelfManager:
             if shelf.dragging or shelf.incoming_drop or shelf.pinned: continue
             if shelf.presentation_kind=='dock' and not blocked and not self.outgoing_drag:
                 if not inside and shelf.visible_state!='hiding': shelf.hide_animated(explicit=False)
-                elif inside and shelf.visible_state=='hiding' and not shelf._explicit_hiding and not self.edge_suppressed: shelf.reveal_from_dock()
+                elif inside and shelf.visible_state=='hiding' and not shelf._explicit_hiding and not self.edge_suppressed:
+                    shelf.reveal_from_dock(file_drag=down)
             elif shelf.presentation_kind=='drag' and shelf.visible_state=='floating' and not blocked:
                 if shelf.shake_idle_expired(pos,now,inside):
                     shelf.hide_animated(explicit=False)
@@ -1485,8 +1568,11 @@ class ShelfManager:
         # Python 3.12 on Windows uses a coarse GetTickCount clock for monotonic.
         # QPC timestamps avoid quantised dt corrupting velocity/acceleration.
         sample_time=time.perf_counter()
-        moving=native_window_move_active()
-        blocked=(self.outgoing_drag or self.drag_started_inside or
+        magnetic_drag=down and self._magnetic_preempts_shake(pos)
+        if magnetic_drag:
+            self._content_gesture_at=None
+            if self.drag_gate.active:self.drag_gate.reset_session()
+        blocked=(self.outgoing_drag or self.drag_started_inside or magnetic_drag or
                  self.shelf.isVisible() and self.shelf.visible_state != 'hiding')
         full_shake=self.shake_detector.update(pos.x(),pos.y(),sample_time,
                                                button_down=down,window_moving=moving,blocked=blocked)
@@ -1523,9 +1609,11 @@ class ShelfManager:
         if getattr(self,'clipboard_preview_dialog',None) is not None:self.clipboard_preview_dialog.hide()
         if getattr(self,'mac_permissions_dialog',None) is not None:self.mac_permissions_dialog.hide()
         if hasattr(self,'clipboard_presenter'):self.clipboard_presenter.close()
+        if hasattr(self,'clipboard_history'):self.clipboard_history.close()
         if self.update_dialog is not None:self.update_dialog.hide()
         if self.update_notice is not None:
             self.update_notice.hide()
+        self.shelf_direct.close()
         self.manual.close()
         self._note_ui('shutdown.manual.closed')
         self.translation.close()
@@ -1589,6 +1677,9 @@ class ShelfManager:
 
 
 def main():
+    if '--verify-saved-screenshots' in sys.argv:
+        from verify_saved_screenshots import run
+        return run(sys.argv)
     if '--verify-translator' in sys.argv:
         from verify_translator import run
         return run(sys.argv,load_font)
@@ -1601,8 +1692,15 @@ def main():
     if '--verify-overview' in sys.argv:
         from offscreen_verify import run_overview
         return run_overview(sys.argv,load_font)
-    cocoa_smoke = '--verify-cocoa-startup' in sys.argv
-    if cocoa_smoke and (sys.platform != 'darwin' or not getattr(sys, 'frozen', False)
+    finder_report = None
+    if '--verify-finder-magnetic' in sys.argv:
+        from verify_finder_magnetic import enabled
+        arguments = sys.argv[sys.argv.index('--verify-finder-magnetic')+1:]
+        if len(arguments)!=1 or not enabled(Path(arguments[0])):
+            return 2
+        finder_report = Path(arguments[0]).resolve()
+    cocoa_smoke = '--verify-cocoa-startup' in sys.argv or finder_report is not None
+    if finder_report is None and cocoa_smoke and (sys.platform != 'darwin' or not getattr(sys, 'frozen', False)
                         or os.environ.get('FLICKDOCK_CI_COCOA_SMOKE') != '1'
                         or os.environ.get('QT_QPA_PLATFORM', '').lower() != 'cocoa'):
         return 2
@@ -1647,6 +1745,13 @@ def main():
                       and mac_icon.is_file() else app_icon())
     manager = ShelfManager(app, cocoa_smoke=cocoa_smoke)
     guard.activated.connect(manager.show_first)
+    if finder_report is not None:
+        from verify_finder_magnetic import run
+        try:
+            return run(manager,finder_report)
+        finally:
+            manager.quit()
+            guard.close()
     QTimer.singleShot(2200, manager.warm_heavy_ui)
     if cocoa_smoke:
         index = sys.argv.index('--verify-cocoa-startup')

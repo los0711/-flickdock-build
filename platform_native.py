@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import ctypes
+from functools import cache
 import os
 from pathlib import Path
 import sys
 
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QCursor, QGuiApplication
+from PySide6.QtGui import QCursor, QGuiApplication, QWindow
 
 
 def foreground_fullscreen(screen_rect):
@@ -132,6 +133,109 @@ def keep_tool_visible_when_inactive(widget, *, platform=None):
     return True
 
 
+def configure_passive_cocoa_panel(widget, *, mouse_tracking=False):
+    if sys.platform!='darwin' or not native_input_available():return False
+    try:
+        import AppKit
+        import objc
+        view=objc.objc_object(c_void_p=ctypes.c_void_p(int(widget.winId())))
+        panel=view.window()
+        if panel is None or not panel.isKindOfClass_(AppKit.NSPanel):return False
+        panel.setStyleMask_(panel.styleMask() | AppKit.NSWindowStyleMaskNonactivatingPanel)
+        panel.setBecomesKeyOnlyIfNeeded_(True)
+        panel.setHidesOnDeactivate_(False)
+        if mouse_tracking:
+            panel.setAcceptsMouseMovedEvents_(True)
+        return True
+    except Exception as error:
+        if not _recoverable_native_window_error(error):raise
+        return False
+
+
+def set_cocoa_panel_pointer(widget, enabled):
+    try:
+        import objc
+        view=objc.objc_object(c_void_p=ctypes.c_void_p(int(widget.winId())))
+        window=view.window()
+        if window is None:return False
+        window.setIgnoresMouseEvents_(not enabled)
+        return True
+    except Exception as error:
+        if not _recoverable_native_window_error(error):raise
+        return False
+
+
+@cache
+def _cocoa_keyboard_panel():
+    from AppKit import NSPanel
+    class FlickDockKeyboardPanel(NSPanel):
+        def canBecomeKeyWindow(self):return True
+        def canBecomeMainWindow(self):return False
+    return FlickDockKeyboardPanel
+
+
+class CocoaNonActivatingHost:
+    """An AppKit panel initialized with nonactivation before embedding Qt."""
+    def __init__(self, widget, *, keyboard=False):
+        import AppKit
+        import objc
+        self._appkit=AppKit
+        panel_type=_cocoa_keyboard_panel() if keyboard else AppKit.NSPanel
+        self.panel=panel_type.alloc().initWithContentRect_styleMask_backing_defer_(
+            AppKit.NSMakeRect(0,0,widget.width(),widget.height()),
+            AppKit.NSWindowStyleMaskBorderless | AppKit.NSWindowStyleMaskNonactivatingPanel,
+            AppKit.NSBackingStoreBuffered,False)
+        self.panel.setHidesOnDeactivate_(False)
+        self.panel.setFloatingPanel_(True)
+        self.panel.setBecomesKeyOnlyIfNeeded_(True)
+        self.panel.setOpaque_(False)
+        self.panel.setBackgroundColor_(AppKit.NSColor.clearColor())
+        self.panel.setHasShadow_(False)
+        self.panel.setAcceptsMouseMovedEvents_(True)
+        self.panel.setIgnoresMouseEvents_(False)
+        self.panel.setLevel_(AppKit.NSFloatingWindowLevel)
+        self.panel.setCollectionBehavior_(_fullscreen_collection_behavior(self.panel,AppKit))
+        self.parent=QWindow.fromWinId(objc.pyobjc_id(self.panel.contentView()))
+        if self.parent is None:raise RuntimeError('Could not embed the translation card in its AppKit panel')
+        widget.winId()
+        self.window=widget.windowHandle()
+        self.window.setParent(self.parent)
+        self.window.setPosition(0,0)
+        self._mouse_monitor=None
+
+    def place(self, geometry):
+        appkit=self._appkit
+        first=appkit.NSScreen.screens()[0].frame()
+        frame=appkit.NSMakeRect(geometry.x(),first.size.height-geometry.y()-geometry.height(),
+                                geometry.width(),geometry.height())
+        if frame!=self.panel.frame():self.panel.setFrame_display_(frame,False)
+        if self.window.size()!=geometry.size():self.window.resize(geometry.size())
+
+    def show(self, *, above=None, keyboard=False):
+        if above is not None:self.panel.setLevel_(above.panel.level()+1)
+        self.panel.orderFrontRegardless()
+        if keyboard:self.panel.makeKeyWindow()
+
+    def hide(self):
+        if self._mouse_monitor is not None:
+            self._appkit.NSEvent.removeMonitor_(self._mouse_monitor)
+            self._mouse_monitor=None
+        if self.panel.isKeyWindow():self.panel.resignKeyWindow()
+        self.panel.orderOut_(None)
+
+    def on_external_click(self, callback):
+        appkit=self._appkit
+        events=appkit.NSEventMaskLeftMouseDown|appkit.NSEventMaskRightMouseDown|appkit.NSEventMaskOtherMouseDown
+        self._mouse_monitor=appkit.NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(events,lambda _:callback())
+
+    def accept_pointer(self, inside):
+        if bool(self.panel.ignoresMouseEvents())==inside:
+            self.panel.setIgnoresMouseEvents_(not inside)
+
+    def opacity(self, alpha):
+        self.panel.setAlphaValue_(alpha)
+
+
 def _fullscreen_collection_behavior(window, appkit):
     # Qt may set MoveToActiveSpace before we raise its native window. Cocoa
     # rejects that flag together with CanJoinAllSpaces. Keep unrelated Qt
@@ -225,19 +329,47 @@ def set_window_topmost(widget, enabled, *, platform=None):
             return bool(set_window_pos(int(widget.winId()), insert_after, 0, 0, 0, 0, 0x0213))
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
             return False
-    if platform == 'darwin':
-        try:
-            import AppKit
-            import objc
-            view = objc.objc_object(c_void_p=ctypes.c_void_p(int(widget.winId())))
-            window = view.window()
-            if window is None:
-                return False
-            window.setLevel_(AppKit.NSFloatingWindowLevel if enabled else AppKit.NSNormalWindowLevel)
-            return True
-        except (AttributeError, ImportError, OSError, RuntimeError, TypeError, ValueError):
+    if platform != 'darwin' or not native_input_available(platform=platform):
+        return False
+    try:
+        import AppKit
+        import objc
+        view = objc.objc_object(c_void_p=ctypes.c_void_p(int(widget.winId())))
+        window = view.window()
+        if window is None:
             return False
-    return False
+
+        identity = objc.pyobjc_id(window)
+        original = getattr(widget, '_flickdock_topmost_behavior', None)
+        same_window = original is not None and original[0] == identity
+        if not enabled:
+            if same_window:
+                window.setCollectionBehavior_(original[1])
+                window.setHidesOnDeactivate_(original[2])
+            if window.level() != AppKit.NSNormalWindowLevel:
+                window.setLevel_(AppKit.NSNormalWindowLevel)
+            widget._flickdock_topmost_behavior = None
+            return True
+
+        if not same_window:
+            widget._flickdock_topmost_behavior = (identity, window.collectionBehavior(), window.hidesOnDeactivate())
+        behavior = _fullscreen_collection_behavior(window, AppKit)
+        behavior &= ~int(AppKit.NSWindowCollectionBehaviorFullScreenPrimary
+                         | AppKit.NSWindowCollectionBehaviorFullScreenNone)
+        changed = (window.collectionBehavior() != behavior or window.hidesOnDeactivate()
+                   or window.level() < AppKit.NSModalPanelWindowLevel)
+        if changed:
+            window.setCollectionBehavior_(behavior)
+            window.setHidesOnDeactivate_(False)
+            if window.level() < AppKit.NSModalPanelWindowLevel:
+                window.setLevel_(AppKit.NSModalPanelWindowLevel)
+        if (changed or not same_window) and window.isVisible() and not window.isMiniaturized():
+            window.orderFrontRegardless()
+        return True
+    except Exception as error:
+        if _recoverable_native_window_error(error):
+            return False
+        raise
 
 
 def lower_shelf_after_reveal(widget, *, platform=None):
@@ -348,6 +480,39 @@ def raise_edge_target(widget, *, platform=None, above=None):
             return False
         raise
     return True
+
+
+def order_companion_behind(companion, front):
+    """Put a separate nonactivating companion behind the visible shelf."""
+    if not native_input_available():
+        return False
+    if sys.platform=='win32':
+        try:
+            from ctypes import wintypes
+            user32=ctypes.WinDLL('user32',use_last_error=True)
+            order=user32.SetWindowPos
+            order.argtypes=(wintypes.HWND,wintypes.HWND,ctypes.c_int,ctypes.c_int,
+                            ctypes.c_int,ctypes.c_int,wintypes.UINT)
+            order.restype=wintypes.BOOL
+            if order(int(companion.winId()),int(front.winId()),0,0,0,0,0x0213):
+                return True
+        except (AttributeError,OSError,RuntimeError,TypeError,ValueError):
+            return raise_shelf_for_reveal(front)
+        return raise_shelf_for_reveal(front)
+    try:
+        import AppKit
+        import objc
+        back_window=objc.objc_object(c_void_p=ctypes.c_void_p(int(companion.winId()))).window()
+        front_window=objc.objc_object(c_void_p=ctypes.c_void_p(int(front.winId()))).window()
+        if back_window is not None and front_window is not None and front_window.windowNumber()>0:
+            back_window.setCollectionBehavior_(_fullscreen_collection_behavior(back_window,AppKit))
+            back_window.setLevel_(front_window.level())
+            back_window.orderWindow_relativeTo_(AppKit.NSWindowBelow,front_window.windowNumber())
+            return True
+    except Exception as error:
+        if not _recoverable_native_window_error(error):
+            raise
+    return raise_shelf_for_reveal(front)
 
 
 def remove_host_window_shadow(widget):

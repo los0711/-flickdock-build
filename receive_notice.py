@@ -1,18 +1,21 @@
 """Manual file-transfer feedback shares the small, nonactivating capsule host."""
+import logging
 from pathlib import Path
-from PySide6.QtCore import QObject,QPoint,QRectF
+from PySide6.QtCore import QObject,QPoint,QRectF,QTimer
 from PySide6.QtGui import QCursor,QGuiApplication
 from async_images import ImageCache
 from intake_notice import CapsuleNotice,COMPACT_SIDE_PX,NOTICE_PROGRESS_DURATION_MS,NOTICE_DURATION_MS,COMPACT_SUCCESS_DURATION_MS,paint_circular_artwork
 from native_ui_common import icon
 from flickdock_icons import document_pixmap
 from transfer_visuals import draw_ring
+from transfer_workbench import reveal_file
 
 TRANSFER_HOST_WIDTH_PX=320
 TRANSFER_CAPSULE_MAX_WIDTH_PX=296
 SEND_RING_COLOR='#26B97A'
 RECEIVE_RING_COLOR='#087CEF'
 MAX_NOTICE_RECORDS=64
+RECEIVE_SUCCESS_DURATION_MS=3200
 TERMINAL={'complete','error','cancelled','interrupted'}
 
 
@@ -29,6 +32,11 @@ class TransferCapsule(CapsuleNotice):
         self.setAccessibleName(self._text)
         self.setAccessibleDescription(self._description+('；点击展开提示' if self._compact else '；点击查看文件传输'))
 
+    def _display_duration(self):
+        if self._phase=='syncing':return NOTICE_PROGRESS_DURATION_MS
+        if self._phase=='success' and self.record['direction']=='receive':return RECEIVE_SUCCESS_DURATION_MS
+        return NOTICE_DURATION_MS
+
     def present(self,record,*,reveal=False):
         same=self.record is not None and self.record['id']==record['id'];previous=self._phase
         previous_state=self.record['state'] if same else None
@@ -40,12 +48,12 @@ class TransferCapsule(CapsuleNotice):
         self._set_progress(progress,reset=not same)
         if not same or not self.isVisible():
             screen=QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
-            self._begin_presentation(screen.availableGeometry());self.timer.start(NOTICE_PROGRESS_DURATION_MS if self._phase=='syncing' else NOTICE_DURATION_MS)
+            self._begin_presentation(screen.availableGeometry());self.timer.start(self._display_duration())
         elif state in TERMINAL and state!=previous_state:
             self._compact=False;self._full_width=self._content_width();self._animate_shape(self._full_width)
-            self.timer.start(NOTICE_DURATION_MS)
+            self.timer.start(self._display_duration())
         elif previous!=self._phase:
-            self.timer.start(NOTICE_PROGRESS_DURATION_MS if self._phase=='syncing' else NOTICE_DURATION_MS)
+            self.timer.start(self._display_duration())
         self._sync_accessibility();self._sync_ring_clock();self.update()
 
     def _paint_leading(self,painter,rect):
@@ -71,7 +79,7 @@ class TransferCapsule(CapsuleNotice):
     def _activate(self):
         if self._compact:
             self._compact=False;self._animate_shape(self._full_width)
-            self.timer.start(NOTICE_PROGRESS_DURATION_MS if self._phase=='syncing' else NOTICE_DURATION_MS);self._sync_accessibility()
+            self.timer.start(self._display_duration());self._sync_accessibility()
         else:self.owner.activate()
 
 
@@ -129,6 +137,16 @@ class FileTransferNotices(QObject):
         if record is None or record['announced']:return
         record.update(state='complete',paths=list(value.get('paths') or record['paths']),announced=True,received=value.get('total',record['total']),message='')
         self.current=record['id'];self._present(record,True)
+        if record['direction']=='receive' and value.get('paths'):
+            QTimer.singleShot(0,self,lambda:self._reveal_received(record))
+
+    def _reveal_received(self,record):
+        if self.closed or self.records.get(record['id']) is not record:return
+        try:
+            # The transport has verified and finalized this destination.
+            reveal_file(record['paths'][0],check_exists=False)
+        except OSError:
+            logging.exception('Unable to show the received file in its folder')
 
     def activate(self):
         record=self.records.get(self.current)

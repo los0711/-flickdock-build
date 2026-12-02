@@ -8,7 +8,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtGui import QColor,QPalette
 from PySide6.QtWidgets import QLabel,QPushButton,QWidget,QProgressBar
 from app_settings import SettingsStore,SettingsDialog
-from native_ui_common import colors
+from native_ui_common import colors,qss_color
 from reference_widgets import button,css
 from shelf_ui_common import FONT_FAMILY
 import theme_accent,ui_theme
@@ -23,6 +23,61 @@ def settle_preferences(dialog):
 
 
 class LiveSettingsTests(unittest.TestCase):
+    def test_history_directory_picker_cancel_move_and_error(self):
+        dialog=self.dialog
+        dialog.show();flush()
+        dialog.select_category('同步与剪贴板',animate=False)
+        with patch('app_settings.QFileDialog.getExistingDirectory',return_value=''):
+            dialog.history_browse.click()
+        self.assertEqual(Path(dialog.history_folder_edit.text()),self.store.base)
+        self.assertTrue(dialog.history_browse.isEnabled())
+        target=self.store.base/'chosen'
+        with patch('app_settings.QFileDialog.getExistingDirectory',return_value=str(target)):
+            dialog.history_browse.click()
+            self.assertFalse(dialog.history_browse.isEnabled())
+            settle_preferences(dialog)
+        self.assertTrue(dialog.history_browse.isEnabled())
+        self.assertEqual(Path(dialog.history_folder_edit.text()),target)
+        blocked=self.store.base/'conflict';blocked.mkdir()
+        (blocked/'clipboard-history.sqlite3').write_bytes(b'user data')
+        with patch('app_settings.QFileDialog.getExistingDirectory',return_value=str(blocked)):
+            dialog.history_browse.click()
+            settle_preferences(dialog)
+        self.assertIn('已有',dialog.error_label.text())
+        self.assertTrue(dialog.history_browse.isEnabled())
+        self.assertEqual(Path(dialog.history_folder_edit.text()),target)
+        self.assertEqual(Path(SettingsStore(self.store.base).clipboard_history_dir),target)
+
+    def test_history_copy_leaves_the_gui_free_to_process_input(self):
+        entered=threading.Event();resume=threading.Event();ticks=[]
+        disk_threads=[]
+        store=self.store.clipboard_history_storage()
+        cache=self.store.base/'clipboard-cache'/'x'/'files';cache.mkdir(parents=True)
+        doc=cache/'doc';doc.write_bytes(b'from another device')
+        store.execute('remember_cloud_files','x',[doc],cache.parent)
+        import shutil
+        copytree=shutil.copytree
+        def delayed(*args,**kwargs):
+            disk_threads.append(QThread.currentThread())
+            entered.set()
+            if not resume.wait(3):raise RuntimeError('copy never resumed')
+            return copytree(*args,**kwargs)
+        timer=QTimer();timer.setInterval(5);timer.timeout.connect(lambda:ticks.append(True))
+        target=self.store.base/'new-history'
+        try:
+            with patch('clipboard_history_store.shutil.copytree',side_effect=delayed), \
+                 patch('app_settings.QFileDialog.getExistingDirectory',return_value=str(target)):
+                self.dialog.history_browse.click()
+                until(entered.is_set)
+                timer.start();until(lambda:len(ticks)>=4)
+                self.store.update(trigger_visible=False)
+                resume.set();settle_preferences(self.dialog)
+            self.assertEqual(store.root,target)
+            self.assertFalse(SettingsStore(self.store.base).trigger_visible)
+            self.assertTrue(disk_threads);self.assertTrue(all(t!=APP.thread() for t in disk_threads))
+        finally:
+            resume.set();timer.stop()
+
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.old_theme=ui_theme.current_theme();self.old_accent=theme_accent.current()
         self.store=SettingsStore(Path(self.temp.name));self.dialog=SettingsDialog(self.store)
@@ -164,7 +219,9 @@ class LiveSettingsTests(unittest.TestCase):
                     self.assertEqual(image.pixelColor(round(5*dpr),image.height()//2).name().upper(),c['action'].upper())
                     self.assertEqual(primary.palette().color(QPalette.ButtonText).name().upper(),c['on_action'].upper())
                     self.assertIn(c['action'],progress.styleSheet())
-                    self.assertEqual(c['transfer_progress_fill'],c['action'])
+                    progress_ink=qss_color(c['transfer_progress_fill'])
+                    self.assertEqual(progress_ink.name().lower(),c['action'].lower())
+                    self.assertEqual(progress_ink.alpha(),42 if theme=='light' else 54)
                     self.assertGreaterEqual(contrast_colors(QColor(c['action']),QColor(c['on_action'])),4.5)
                 self.dialog.choose_accent_color();picker=self.dialog._accent_picker;flush()
                 pixel=picker.grab().toImage().pixelColor(8,8)

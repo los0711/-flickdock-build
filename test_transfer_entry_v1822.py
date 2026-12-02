@@ -15,6 +15,23 @@ from wan_transfer import WanTransferService
 
 
 class EntryTests(unittest.TestCase):
+    def test_prewarmed_mode_accepts_drops_before_and_after_switch(self):
+        from types import SimpleNamespace
+        from flickdock import ShelfManager
+        with tempfile.TemporaryDirectory() as directory:
+            base=Path(directory);lan=FakeLan();wan=WanTransferService(base/'wan',enabled=False)
+            dialog=LanDialog(lan,SettingsStore(base/'profile'))
+            try:
+                manager=SimpleNamespace(_quitting=False,_shelf_uses_frame_budget=lambda:False)
+                ShelfManager._prewarm_transfer_other(manager,dialog,wan)
+                panel=dialog._panels[wan]
+                self.assertIs(dialog.panel.service,lan)
+                self.assertTrue(all(widget.acceptDrops() for widget in (panel,*panel.findChildren(QWidget))))
+                self.assertIs(dialog.set_service(wan),panel)
+                self.assertIs(dialog.set_service(lan).service,lan)
+                self.assertEqual(dialog.panel_stack.count(),2)
+            finally:dialog.hide();dialog.deleteLater();wan.close();wan.deleteLater();flush()
+
     def test_only_the_targeted_transfer_option_animates_and_stops(self):
         from transfer_entry import TransferDropSurface
         root=QWidget();root.resize(240,160);surface=TransferDropSurface(root);surface.resize(220,108)
@@ -41,19 +58,27 @@ class EntryTests(unittest.TestCase):
                     self.assertEqual(motion.progress,0.);self.assertEqual(motion.animation.state(),motion.animation.Stopped)
         finally:root.hide();root.deleteLater();flush()
 
-    def test_mode_transition_captures_the_painted_old_page_not_an_empty_surface(self):
+    def test_mode_switch_updates_the_live_page_without_capture_and_keeps_slider_inside(self):
         with tempfile.TemporaryDirectory() as directory:
             base=Path(directory);lan=FakeLan();wan=WanTransferService(base/'wan',enabled=False)
             dialog=LanDialog(lan,SettingsStore(base/'profile'));dialog.show();flush()
             try:
-                from PySide6.QtCore import QRect
-                old=dialog.panel;area=QRect(old.drop_zone.mapTo(dialog.panel_stack,QPoint()),old.drop_zone.size())
-                before=dialog.panel_stack.grab().toImage().copy(area)
-                with patch('ui_transitions.motion_allowed',return_value=True):dialog.set_service(wan)
-                self.assertFalse(dialog._page_fade.snapshot.isNull())
-                self.assertEqual(dialog._page_fade.snapshot.toImage().copy(area),before)
-                until(lambda:not dialog._page_fade.isVisible())
-                self.assertIs(dialog.panel.service,wan);self.assertTrue(dialog.panel.drop_zone.isVisible())
+                from PySide6.QtCore import QRectF
+                segment=dialog.mode_segment
+                animation=segment._selection_animation
+                with patch('ui_transitions.motion_allowed',return_value=True), \
+                     patch.object(dialog.panel_stack,'grab',side_effect=AssertionError('page capture during switch')):
+                    for mode,service in (('wan',wan),('lan',lan),('wan',wan)):
+                        current=QRectF(segment._selection_rect)
+                        dialog.set_service(service)
+                        self.assertIs(dialog.panel_stack.currentWidget(),dialog.panel)
+                        self.assertTrue(dialog.panel.drop_zone.isVisible())
+                        self.assertEqual(segment._selection_rect,current)
+                        for time_at in (10,35,60):
+                            animation.setCurrentTime(time_at)
+                            self.assertTrue(QRectF(segment.rect()).contains(segment._selection_rect))
+                    animation.setCurrentTime(animation.duration())
+                    self.assertEqual(segment._selection_rect,QRectF(dialog.mode_buttons['wan'].geometry()))
             finally:dialog.hide();dialog.deleteLater();wan.close();wan.deleteLater();flush()
 
     def test_slow_network_path_information_never_blocks_mode_switch_or_duplicates_probe(self):
@@ -124,7 +149,11 @@ class EntryTests(unittest.TestCase):
 
     def test_local_receive_code_uses_the_theme_accent_and_peer_input_keeps_its_surface(self):
         from native_ui_common import colors
-        from PySide6.QtGui import QColor
+        from PySide6.QtGui import QColor,QPalette
+        import theme_accent
+        previous=theme_accent.current()
+        self.addCleanup(theme_accent.set_color,previous)
+        theme_accent.set_color('#207CD8')
         with tempfile.TemporaryDirectory() as directory:
             base=Path(directory);wan=WanTransferService(base/'wan',enabled=False)
             dialog=LanDialog(wan,SettingsStore(base/'profile'));dialog.show();flush()
@@ -134,8 +163,8 @@ class EntryTests(unittest.TestCase):
                     dialog.apply_theme(theme);flush()
                     self.assertEqual(panel.send_code_value.height(),panel.peer_code_input.height())
                     palette=colors(theme)
-                    self.assertNotEqual(QColor(palette['action']),QColor(palette['input']))
-                    for field,role in ((panel.send_code_value,'action'),(panel.peer_code_input,'input')):
+                    self.assertEqual(panel.send_code_value.palette().color(QPalette.ButtonText),QColor(palette['action']))
+                    for field,role in ((panel.send_code_value,'control'),(panel.peer_code_input,'input')):
                         image=field.grab().toImage();ratio=image.devicePixelRatio()
                         pixel=image.pixelColor(round(8*ratio),round((field.height()-8)*ratio))
                         self.assertEqual(pixel.name(),QColor(palette[role]).name(),(theme,field.objectName(),pixel.name()))

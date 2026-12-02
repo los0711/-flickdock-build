@@ -27,6 +27,29 @@ class UnitsApi(FakeApi):
 
 
 class IncrementalTests(unittest.TestCase):
+    def test_periods_preserve_abbreviations_and_offsets_in_long_input(self):
+        sentence = 'Mr. Wu saw Prof. Ng in the U.S. office.'
+        text = (sentence + '  \r\n') * 200
+        units = split_units(text)
+        # "U.S" contains two initials and is treated as a sentence end
+        # by the existing protocol; offsets and original gaps must round-trip.
+        self.assertEqual([u.text for u in units[:2]], ['Mr. Wu saw Prof. Ng in the U.S.', 'office.'])
+        self.assertEqual(len(units), 400)
+        self.assertEqual(''.join(u.text + u.gap for u in units), text)
+        self.assertTrue(all(text[u.start:u.end] == u.text for u in units))
+
+    def test_cache_reuse_preserves_contextual_and_evicted_translations(self):
+        document = TranslationDocument()
+        options = ('en', 'zh', ())
+        original = 'Yes. Yes. Done.'
+        units = document.plan(original, options)
+        for unit, value in zip(units, ('可以。', '对。', '完成。')):
+            unit.translation = value
+        document.commit(original, units, options)
+        document.cache.pop((options, 'Done.'))
+        planned = document.plan(original + ' Next.', options)
+        self.assertEqual([u.translation for u in planned], ['可以。', '对。', '完成。', None])
+
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.store=TranslatorStore(self.temp.name,autoload=False);self.store.data['live']=False
         self.api=UnitsApi();self.session=TranslatorSession(self.api,self.store,detector=lambda text:'英语');self.session.source='en';self.session.target='zh'
@@ -100,6 +123,20 @@ class NativeFixTests(unittest.TestCase):
         self.view=TranslatorDialog(SimpleNamespace(settings=SettingsStore(self.temp.name),shelf=self.shelf),api=self.api,store=self.store,speech=self.speech,detector=lambda text:'英语')
         self.view.show();self.view.source_editor.setPlainText('Hello world.');self.view.session.translate();self.api.finish('你好，世界。');settle(timeout=.02)
     def tearDown(self):self.view.shutdown();self.view.deleteLater();self.shelf.deleteLater();settle(timeout=.03);self.patch.stop();self.temp.cleanup()
+    def test_long_source_and_result_scroll_by_pixels_and_keep_the_selection(self):
+        from PySide6.QtGui import QTextCursor
+        for editor in (self.view.source_editor,self.view.output_editor):
+            editor.setPlainText('A real sample for moving the text viewport.\n'*200)
+            selected=editor.textCursor();selected.setPosition(4);selected.setPosition(12,QTextCursor.KeepAnchor)
+            editor.setTextCursor(selected)
+            bar=editor.verticalScrollBar()
+            settle(timeout=.03)
+            self.assertGreater(bar.maximum(),1200)
+            bar.setValue(12);before=editor.cursorRect(selected).top()
+            bar.setValue(13);after=editor.cursorRect(selected).top()
+            self.assertEqual(before-after,1)
+            self.assertEqual(editor.textCursor().selectedText(),selected.selectedText())
+            self.assertFalse(editor.acceptRichText())
     def test_real_close_button_stays_closed_after_refresh(self):
         self.view._speak(True);self.voice.finish_voice();self.voice.finish_audio();settle(timeout=.02)
         card=self.view.speech_bars['target'][0];self.assertTrue(card.isVisible())
@@ -181,6 +218,8 @@ class NativeFixTests(unittest.TestCase):
     def test_notice_entry_populates_real_translator_without_morphing_the_capsule(self):
         from flickdock import ShelfManager
         manager=self.view.manager;manager.translator_dialog=self.view;manager._note_ui=lambda event:None
+        manager._remember_overview_position=lambda:None
+        manager._ensure_translator_dialog=lambda:self.view
         manager.shelf._release_reveal_level=lambda:None
         ShelfManager.show_translator_dialog(manager,text='Synthetic copied message.',target='ja')
         self.assertEqual(self.view.source_editor.toPlainText(),'Synthetic copied message.');self.assertEqual(self.view.session.target,'ja')

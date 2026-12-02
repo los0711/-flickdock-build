@@ -146,12 +146,13 @@ class UtilityPreferenceTests(unittest.TestCase):
             def manufacturer(self):return 'Maker'
             def model(self):return 'Panel'
             def serialNumber(self):return self.serial
+            def geometry(self):return QRect(0,0,1920,1080)
         main=Screen('DISPLAY1','111');second=Screen('DISPLAY2','222');third=Screen('DISPLAY3','333')
         with tempfile.TemporaryDirectory() as directory,patch('display_triggers.QGuiApplication.primaryScreen',return_value=main),patch('display_triggers.QGuiApplication.screens',return_value=[main,second]) as screens:
             store=SettingsStore(Path(directory));editor=DisplayTriggerEditor(store)
             try:
                 self.assertTrue(display_values(store,main)['enabled']);self.assertFalse(display_values(store,second)['enabled'])
-                row=editor.rows[display_id(second)];row.toggle.setChecked(True);row.edge.setCurrentIndex(row.edge.findData('left'));row.controls['position'].setValue(73)
+                row=editor.rows[display_id(second)];row.toggle.setChecked(True);row.set_edge('left');row.controls['position'].setValue(73)
                 self.assertFalse(store.display_triggers);store.update(display_triggers=editor.profiles())
                 self.assertEqual(display_values(store,second)['dock_position'],73);self.assertEqual(display_values(store,main)['dock_position'],8)
                 screens.return_value=[main,third];editor.refresh();self.assertNotIn(display_id(second),editor.rows)

@@ -12,6 +12,10 @@ from shiboken6 import isValid
 
 RADIUS=92.
 CELL=160
+_GEOMETRY_EVENTS=frozenset((QEvent.Move,QEvent.Resize,QEvent.Show,QEvent.Hide,QEvent.ParentChange,QEvent.WindowStateChange))
+_EXIT_EVENTS=(QEvent.Hide,QEvent.Leave,QEvent.WindowDeactivate)
+_POINTER_EVENTS=(QEvent.MouseMove,QEvent.HoverMove)
+_REVEAL_EVENTS=_GEOMETRY_EVENTS.union(_EXIT_EVENTS,_POINTER_EVENTS)
 
 
 def outline_light_color(theme):
@@ -108,16 +112,15 @@ class BorderReveal(QObject):
             if isValid(widget):widget.update(previous.get(widget,QRect()).united(regions.get(widget,QRect())))
 
     def eventFilter(self,watched,event):
-        if not isinstance(watched,QWidget):return False
         kind=event.type()
+        if kind not in _REVEAL_EVENTS or not isinstance(watched,QWidget):return False
         owner=self.window() if self.window else None
-        if watched is owner and kind in (QEvent.Hide,QEvent.Leave,QEvent.WindowDeactivate):
+        if watched is owner and kind in _EXIT_EVENTS:
             self.set_position(None,None)
-        elif kind in (QEvent.Move,QEvent.Resize,QEvent.Show,QEvent.Hide,QEvent.ParentChange,QEvent.WindowStateChange):
+        elif kind in _GEOMETRY_EVENTS:
             if watched is owner or watched in self.surfaces or watched in self._ancestors:
                 self._geometry_changed()
-        elif kind==QEvent.MouseMove:self.set_position(event.globalPosition(),watched.window())
-        elif kind==QEvent.HoverMove:self.set_position(event.globalPosition(),watched.window())
+        elif kind in _POINTER_EVENTS:self.set_position(event.globalPosition(),watched.window())
         return False
     def paint_stroke(self,painter,path,width,*,pen=None,widget=None):
         if widget is None:widget=painter.device()

@@ -122,14 +122,16 @@ class TranslatorControlsTests(unittest.TestCase):
         start=view.surface.geometry().bottomRight();origin=view.mapToGlobal(start)
         def drag(kind,offset,button,buttons):
             event=QMouseEvent(kind,QPointF(start+offset),QPointF(origin+offset),button,buttons,Qt.NoModifier)
-            return chrome.eventFilter(view,event)
-        self.assertTrue(drag(QEvent.MouseButtonPress,QPoint(),Qt.LeftButton,Qt.LeftButton))
-        for offset in (QPoint(-28,-12),QPoint(-110,-32),QPoint(-220,-48)):
-            self.assertTrue(drag(QEvent.MouseMove,offset,Qt.NoButton,Qt.LeftButton))
+            QApplication.sendEvent(view,event)
+        drag(QEvent.MouseButtonPress,QPoint(),Qt.LeftButton,Qt.LeftButton)
+        self.assertIsNotNone(chrome._drag)
+        for offset in (QPoint(-28,-12),QPoint(-110,-32),QPoint(-190,-40)):
+            drag(QEvent.MouseMove,offset,Qt.NoButton,Qt.LeftButton)
             settle(timeout=.01)
             grab=view.grab().toImage();center=view.surface.geometry().center()*grab.devicePixelRatio()
             self.assertEqual(grab.pixelColor(center).alpha(),255)
-        self.assertTrue(drag(QEvent.MouseButtonRelease,offset,Qt.LeftButton,Qt.NoButton))
+            self.assertEqual(view.size().toTuple(),(1040+offset.x(),640+offset.y()))
+        drag(QEvent.MouseButtonRelease,QPoint(-220,-48),Qt.LeftButton,Qt.NoButton)
         self.assertEqual(view.size().toTuple(),(820,592));self.assertIsNone(chrome._drag)
 
     def test_success_is_green_and_expiring_it_preserves_a_later_error(self):

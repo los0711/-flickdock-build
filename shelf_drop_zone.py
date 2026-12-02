@@ -47,7 +47,7 @@ class DropZone(QFrame):
 
     def _set_card_hover(self,active,point=None):
         local=self.icon.mapFrom(self,point) if point is not None else None
-        self.icon.set_hover(bool(active) and not self._transfer_choice_active,local)
+        self.icon.set_hover(bool(active) and not self._transfer_choice_active and not self.drop_highlight,local)
 
     def set_transfer_choice_active(self,active):
         self._transfer_choice_active=bool(active)
@@ -92,9 +92,10 @@ class DropZone(QFrame):
 
     def set_incoming_drag(self,active,point=None,*,accepted=False):
         active=bool(active) and not self._transfer_choice_active
+        changed=active!=self.drop_highlight
         self.drop_highlight=active
         self.icon.set_drop_preview(active,self.icon.mapFrom(self,point) if point is not None else None,accepted=accepted)
-        self._set_card_hover(active)
+        if changed:self._set_card_hover(False)
 
     def dragEnterEvent(self, event):
         self._click_armed=False
@@ -113,7 +114,7 @@ class DropZone(QFrame):
             event.ignore()
 
     def dragMoveEvent(self, event):
-        if self.shelf.accepts_content_drop(event):
+        if self.shelf.accepts_content_drop(event,admitted=self.drop_highlight):
             self.shelf.observe_edge_file_move(event,origin=self)
             self.set_incoming_drag(True,event.position().toPoint())
             self.shelf.touch()
@@ -159,10 +160,14 @@ class DropZone(QFrame):
         # delivering Enter. Reconcile once after layout, without a polling loop.
         QTimer.singleShot(0,self,self._reconcile_card_hover)
 
-    def _reconcile_card_hover(self):
+    def _reconcile_card_hover(self,cursor=None):
         if not self.isVisible():return
-        cursor=QCursor.pos();point=self.mapFromGlobal(cursor);hit=QApplication.widgetAt(cursor)
-        inside=not self._transfer_choice_active and self.rect().contains(point) and (hit is None or hit.window() is self.window())
+        cursor=QCursor.pos() if cursor is None else cursor
+        point=self.mapFromGlobal(cursor)
+        inside=not self._transfer_choice_active and self.rect().contains(point)
+        if inside:
+            hit=QApplication.widgetAt(cursor)
+            inside=hit is None or hit.window() is self.window()
         if inside!=self._pointer_hovered:
             self._pointer_hovered=inside;self._apply_style()
             self.feedback.animate({'hover':float(inside)},response=.14,damping=1.0)

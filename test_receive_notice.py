@@ -38,6 +38,8 @@ class ReceiveNoticeTests(unittest.TestCase):
         self.manager=SimpleNamespace(app=APP,shelf=self.owner,settings=settings,account=self.account,wan=self.wan,
             show_wan_dialog=Mock(),wan_dialog=SimpleNamespace(panel=self.panel))
         self.notice=FileTransferNotices(self.manager,self.wan);self.manager.receive_notice=self.notice
+        reveal=patch('receive_notice.reveal_file')
+        self.reveal=reveal.start();self.addCleanup(reveal.stop)
         self.offer=dict(id='qa-transfer',peer='另一台电脑',names=['原始文件.zip'],count=1,total=1024*1024,
             account_device=True,account_id=self.account.account['id'])
         self.motion=patch('native_ui_common.reduced_motion',return_value=True);self.motion.start()
@@ -83,8 +85,29 @@ class ReceiveNoticeTests(unittest.TestCase):
         self.assertEqual(toast._phase,'syncing')
         path,value=self.complete();self.assertEqual(toast._phase,'success');self.assertFalse(toast._compact)
         self.assertTrue(toast.timer.isActive());self.assertFalse(toast._ring_clock.isActive())
+        from receive_notice import RECEIVE_SUCCESS_DURATION_MS
+        self.assertEqual(toast.timer.interval(), RECEIVE_SUCCESS_DURATION_MS)
         toast._expire();self.assertFalse(toast.isVisible());self.wan.completed.emit(value)
+        APP.processEvents()
+        self.reveal.assert_called_once_with(str(path),check_exists=False)
         self.assertFalse(toast.isVisible());self.assertTrue(path.exists())
+
+    def test_lan_completion_reveals_one_final_receive_path_and_skips_send(self):
+        lan=Service()
+        notice=FileTransferNotices(self.manager,lan)
+        try:
+            path=self.root/'final (1).zip';path.write_bytes(b'confirmed')
+            offer=dict(self.offer,id='lan-receive')
+            lan.offer_received.emit(offer)
+            lan.completed.emit(dict(id=offer['id'],direction='receive',paths=[str(path),str(self.root/'second.txt')]))
+            APP.processEvents()
+            self.reveal.assert_called_once_with(str(path),check_exists=False)
+            notice.begin(dict(offer,id='lan-send',direction='send'))
+            lan.completed.emit(dict(id='lan-send',direction='send',paths=[str(path)]))
+            APP.processEvents()
+            self.assertEqual(self.reveal.call_count,1)
+        finally:
+            notice.close();notice.deleteLater()
 
     def test_send_and_receive_colors_follow_real_progress_and_interruption_can_resume(self):
         from receive_notice import SEND_RING_COLOR,RECEIVE_RING_COLOR
@@ -108,6 +131,7 @@ class ReceiveNoticeTests(unittest.TestCase):
         self.assertFalse(self.notice.toast.isVisible());self.assertFalse(self.notice.records)
         self.progress();self.complete();self.assertFalse(self.notice.toast.isVisible())
         self.assertFalse(self.notice.toast.timer.isActive())
+        APP.processEvents();self.reveal.assert_not_called()
 
     def test_terminal_result_expands_a_compact_notice_before_animated_close(self):
         from intake_notice import COMPACT_SIDE_PX

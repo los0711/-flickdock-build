@@ -3,7 +3,8 @@ from __future__ import annotations
 import os
 import sys
 import time
-from collections import Counter
+from collections import Counter, deque
+from itertools import chain
 
 from PySide6.QtCore import QEvent
 from PySide6.QtCore import QObject
@@ -16,7 +17,6 @@ from PySide6.QtGui import QPainter
 from native_ui_common import font_css_stack
 from PySide6.QtWidgets import QApplication
 from PySide6.QtWidgets import QFrame
-from PySide6.QtWidgets import QGraphicsEffect
 from PySide6.QtWidgets import QGridLayout
 from PySide6.QtWidgets import QHBoxLayout
 from PySide6.QtWidgets import QSizePolicy
@@ -51,8 +51,6 @@ from transfer_visuals import transfer_phase_label
 from widget_retirement import WidgetRetirementQueue
 import math
 import shelf_ui_common
-import sys
-import time
 import ui_theme
 
 VIRTUAL_FILE_THRESHOLD=64
@@ -143,7 +141,10 @@ class _SidebarCollapse(QObject):
         width=self.view.sidebar.width()
         compact=max(0.,min(1.,(108-width)/(108-self.RAIL_WIDTH)))
         for i,row in enumerate(self.rows):
-            row._sidebar_label_alpha=max(0.,min(1.,values[i]))
+            alpha=max(0.,min(1.,values[i]))
+            if (getattr(row,'_sidebar_label_alpha',None)==alpha and
+                    getattr(row,'_sidebar_compact_progress',None)==compact):continue
+            row._sidebar_label_alpha=alpha
             row._sidebar_compact_progress=compact
             row.update()
         self.view._position_nav_counts()
@@ -151,21 +152,6 @@ class _SidebarCollapse(QObject):
     def _rotate(self,values):
         self.view.sidebar_toggle.angle=values['angle']
         self.view.sidebar_toggle.update()
-
-
-class _RowPressEffect(QGraphicsEffect):
-    """Scale only the painted row; layout and pointer bounds stay fixed."""
-    def __init__(self, row):
-        super().__init__(row);self.row=row
-
-    def draw(self, painter):
-        scale=1-.025*max(0.,min(1.,self.row.motion.values['down']))
-        bounds=self.sourceBoundingRect(Qt.LogicalCoordinates)
-        center=bounds.center()
-        offset=QPoint()
-        source=self.sourcePixmap(Qt.LogicalCoordinates,offset,QGraphicsEffect.PixmapPadMode.NoPad)
-        painter.save();painter.translate(center);painter.scale(scale,scale);painter.translate(-center)
-        painter.drawPixmap(QPointF(offset),source);painter.restore()
 
 
 _SCROLL_PROFILE = os.environ.get('FLICKDOCK_PROFILE_SCROLL') == '1'
@@ -193,7 +179,7 @@ class FileRow(QFrame):
         self._keyboard_focus=False
         self._highlighted=False
         self.motion=Spring(self,{'highlight':0,'down':0},self._hover_frame,motion=popup.shelf.manager.motion)
-        self.motion.settled.connect(self._finish_press)
+        self._press_amount=0.
         row=QHBoxLayout(self);row.setContentsMargins(FILE_ROW_LEFT_INSET_PX,8,8,8);row.setSpacing(FILE_ROW_ITEM_GAP_PX)
         self.selection_check=SelectionCheck(self);self.selection_check.setFixedSize(40,40);self.selection_check.setChecked(path in popup.selected)
         self.selection_check.setAccessibleName('选择 '+popup.shelf.content.title(path))
@@ -202,9 +188,9 @@ class FileRow(QFrame):
         row.addWidget(self.selection_check)
         self.icon_label=ThumbnailLabel(popup.shelf,path,self);self.icon_label.setProperty('suppressPinBadge',True);self.icon_label.setAttribute(Qt.WA_TransparentForMouseEvents);row.addWidget(self.icon_label)
         names=QVBoxLayout();names.setSpacing(0)
-        self.name_label=ElidedLabel(self);self.name_label.setText(popup.shelf.content.title(path));self.name_label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.name_label=ElidedLabel(self,defer_elision=True);self.name_label.setText(popup.shelf.content.title(path));self.name_label.setAttribute(Qt.WA_TransparentForMouseEvents)
         css(self.name_label,"color:#F5F5F7;background:transparent;border:0;font:600 12px 'FlickDock UI';","color:#1D1D1F;background:transparent;border:0;font:600 12px 'FlickDock UI';")
-        self.detail_label=MetadataLabel(self);self.detail_label.setFixedHeight(17)
+        self.detail_label=MetadataLabel(self,defer_elision=True);self.detail_label.setFixedHeight(17)
         from native_ui_common import colors
         css(self.detail_label,*[f"color:{colors(t)['file_description']};background:transparent;border:0;font:9px {font_css_stack()};" for t in ('dark','light')])
         self.detail_label.setAttribute(Qt.WA_TransparentForMouseEvents)
@@ -229,12 +215,10 @@ class FileRow(QFrame):
         highlighted=values['highlight']>.3
         if highlighted!=self._highlighted:
             self._highlighted=highlighted;self.popup.shelf.surface_effect.invalidate_source();self.update()
-        effect=self.graphicsEffect()
-        if isinstance(effect,_RowPressEffect):effect.update()
-
-    def _finish_press(self):
-        if self.motion.values['down']==0 and isinstance(self.graphicsEffect(),_RowPressEffect):
-            self.setGraphicsEffect(None)
+        amount=values['down']
+        if amount!=self._press_amount:
+            self._press_amount=amount
+            self.update()
 
     def refresh_content(self):
         from reference_widgets import invalidate_thumbnail,item_detail
@@ -264,16 +248,21 @@ class FileRow(QFrame):
             started=time.perf_counter()
             try:return self._paint_row(event,palette,ink,outside_content_view,paint_rounded_surface)
             finally:_record_row_paint(time.perf_counter()-started)
-        if outside_content_view(self):return
         self._paint_row(event,palette,ink,outside_content_view,paint_rounded_surface)
 
     def _paint_row(self,event,palette,ink,outside_content_view,paint_rounded_surface):
         if outside_content_view(self):return
         c=palette();chosen=self.path in self.popup.selected
-        self.selection_check.blockSignals(True);self.selection_check.setChecked(chosen);self.selection_check.blockSignals(False)
+        if self.selection_check.isChecked()!=chosen:
+            blocked=self.selection_check.blockSignals(True)
+            self.selection_check.setChecked(chosen)
+            self.selection_check.blockSignals(blocked)
         p=QPainter(self);p.setRenderHint(QPainter.Antialiasing)
         fill=ink(self._fill_role(chosen,c))
-        paint_rounded_surface(p,self.rect(),c['card_radius'],fill,ink(c['selected_border'] if chosen else c['border']))
+        bounds=QRectF(self.rect())
+        press=max(0.,min(1.,self._press_amount))
+        bounds.adjust(press*4,press*1.5,-press*4,-press*1.5)
+        paint_rounded_surface(p,bounds,c['card_radius'],fill,ink(c['selected_border'] if chosen else c['border']))
         p.end()
 
     def _fill_role(self,chosen,colors):
@@ -305,7 +294,7 @@ class FileRow(QFrame):
                         thumbnail(self.popup.shelf,self.path,40,self.devicePixelRatioF()),
                         self.icon_label.cloud_status,self.popup.shelf.content.transfers.get(self.path),
                         SharedText(bounds(self.name_label),self.name_label.full_text,self.name_label.font(),title_ink),
-                        SharedText(summary,prefix,detail.font(),detail_ink),
+                        SharedText(summary,prefix,detail.font(),detail_ink,elide=Qt.ElideLeft),
                         SharedText(stamp,detail._timestamp,technical_font(detail.font()),detail_ink),
                         ink(self._fill_role(chosen,c)),ink(c['selected_border' if chosen else 'border']),c['card_radius'],
                         self.selection_check.selection_pose(QPointF(self.selection_check.mapTo(viewport,QPoint()))),
@@ -333,18 +322,18 @@ class FileRow(QFrame):
                 (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
             if not self._pending_deselect:
                 self.popup.select_item(self.path, bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier),bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
-            self.popup.rows_body.update()
-            for child in self.popup.rows_body.findChildren(FileRow):
-                child.update()
-            if self.graphicsEffect() is None:self.setGraphicsEffect(_RowPressEffect(self))
-            self.motion.animate({"highlight": 1.0,"down":1.0}, response=.12, damping=1)
+            from ui_transitions import motion_allowed
+            if self.motion.motion and motion_allowed():
+                self.motion.jump({"down":max(.55,self._press_amount)})
+                self.motion.animate({"highlight":1.,"down":1.},response=.12,damping=1)
+            else:self.motion.animate({"highlight":1.},response=.12,damping=1)
             event.accept();return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
         if event.buttons() & Qt.MouseButton.LeftButton and not self.did_drag and (event.position().toPoint() - self.origin).manhattanLength() > 8:
             self.did_drag = True
-            self.motion.animate({'down':0},response=.18,damping=.9)
+            if self._press_amount:self.motion.animate({'down':0.},response=.18,damping=.9)
             chosen = [p for p in self.popup.shelf.files[self.popup.mode] if p in self.popup.selected]
             self.popup.shelf.drag_files(self.popup.mode, chosen or [self.path])
             QTimer.singleShot(0, self.popup.rebuild)
@@ -360,7 +349,7 @@ class FileRow(QFrame):
         if event.button()==Qt.MouseButton.LeftButton and not self.did_drag and getattr(self,'_pending_deselect',False):
             self.popup.select_item(self.path,toggle=True)
         self._pending_deselect=False
-        self.motion.animate({'down':0},response=.20,damping=.8)
+        if self._press_amount:self.motion.animate({'down':0.},response=.20,damping=.8)
         if event.button()==Qt.LeftButton:event.accept();return
         super().mouseReleaseEvent(event)
 
@@ -410,10 +399,13 @@ class ContentsPopup(QFrame):
         self.pins=shelf.file_pins
         self._cloud_statuses={}
         self._upload_metadata={}
+        self._strip_order=None
+        self._nav_metrics={}
         self.sort_key=None;self.sort_direction=0
         self._item_widgets={}
         self._content_dirty=False
-        self._virtual_rows=False;self._virtual_ready=False;self._visible_queue=[]
+        self._virtual_rows=False;self._virtual_ready=False
+        self._visible_window=None;self._visible_queue=deque()
         self._positioned_rows=False
         self._pending_view_mode=None;self._view_writer=None
         self.retirement=WidgetRetirementQueue(self)
@@ -453,7 +445,9 @@ class ContentsPopup(QFrame):
         self._sidebar_collapse=_SidebarCollapse(self)
         for row in self.scope_buttons.values():row.installEventFilter(self)
         self.scroll.viewport().installEventFilter(self)
-        self.rebuild();self.update_transfer_status()
+        # The owner prepares the destination size before reset_for_open().
+        # Building here would populate the miniature parent layout first and
+        # immediately discard that work for the real overview breakpoints.
         self.drop_router=OverviewDropRouter(self)
         from transfer_entry import TransferEntryRouter
         self.transfer_entry=TransferEntryRouter(self,self.lan_nav,lambda mode,paths:self.shelf.manager.queue_transfer_paths(mode,paths))
@@ -461,7 +455,10 @@ class ContentsPopup(QFrame):
 
     def eventFilter(self,watched,event):
         if event.type()==QEvent.Resize and watched in self.scope_buttons.values():
-            self._position_nav_counts()
+            for key,control in self.scope_buttons.items():
+                if control is watched:
+                    self._position_nav_count(key)
+                    break
         if watched is self.scroll.viewport() and event.type()==QEvent.Resize and self._virtual_ready:
             if self._positioned_rows and event.size().width()!=event.oldSize().width():
                 self._resize_positioned_rows()
@@ -659,20 +656,53 @@ class ContentsPopup(QFrame):
             transition.request(show_preview,280 if self.width()<980 else 340,animate=False)
         else:self.preview.setVisible(show_preview)
 
+    def sync_live_translation_mark(self):
+        dialog = getattr(self.shelf.manager,'translator_dialog',None)
+        live = getattr(dialog,'live_editor_translation',None)
+        control = self.translator_nav
+        running = bool(live and live.running)
+        mark = getattr(control,'live_translation_mark',None)
+        if running and mark is None:
+            from live_translation_motion import LiveTranslationMark
+            mark = control.live_translation_mark = LiveTranslationMark(control)
+        if mark is None:
+            return
+        control.setAccessibleDescription('自动翻译运行中' if running else '')
+        count = self.nav_counts.get('all')
+        count_width = max(20,min(60,count.fontMetrics().horizontalAdvance(count.text())+12)) if count is not None else 20
+        x = control.width() - 12 - count_width // 2 - mark.width() // 2
+        mark.move(x, (control.height() - mark.height()) // 2)
+        expanded = self._sidebar_collapse.open and self.sidebar.width() >= 124 and getattr(control,'_sidebar_label_alpha',1.) >= .85
+        mark.set_running(running and expanded)
+
     def _position_nav_counts(self):
-        for key,badge in self.nav_counts.items():
-            control=self.scope_buttons[key]
+        self.sync_live_translation_mark()
+        for key in self.nav_counts:self._position_nav_count(key)
+
+    def _position_nav_count(self,key):
+        badge=self.nav_counts[key];control=self.scope_buttons[key]
+        if (not self._sidebar_collapse.open or self.sidebar.width()<124
+                or getattr(control,'_sidebar_label_alpha',1.)<.85):
+            if not badge.isHidden():badge.hide()
+            return
+        # The spring changes geometry, not glyph advances. Remeasure only
+        # when the actual text, icon, font or screen DPI changes.
+        metrics_key=(badge.text(),badge.font(),control.text(),control.font(),
+                     control.iconSize().width(),control.logicalDpiX(),control.logicalDpiY(),control.devicePixelRatioF())
+        cached=self._nav_metrics.get(key)
+        if cached is None or cached[0]!=metrics_key:
             width=max(20,min(60,badge.fontMetrics().horizontalAdvance(badge.text())+12))
-            left=control.width()-width-12
             label_end=12+control.iconSize().width()+8+control.fontMetrics().horizontalAdvance(control.text())
-            visible=(self._sidebar_collapse.open and self.sidebar.width()>=124 and left>=label_end+4
-                     and getattr(control,'_sidebar_label_alpha',1.)>=.85)
-            if not visible:
-                if not badge.isHidden():badge.hide()
-                continue
-            if badge.width()!=width:badge.setFixedSize(width,20)
-            if badge.x()!=left:badge.move(left,(control.height()-20)//2)
-            if badge.isHidden():badge.show()
+            self._nav_metrics[key]=(metrics_key,width,label_end)
+        else:_,width,label_end=cached
+        left=control.width()-width-12
+        if left<label_end+4:
+            if not badge.isHidden():badge.hide()
+            return
+        if badge.width()!=width:badge.setFixedSize(width,20)
+        top=(control.height()-20)//2
+        if badge.x()!=left or badge.y()!=top:badge.move(left,top)
+        if badge.isHidden():badge.show()
 
     def toggle_narrow_preview(self):
         if not self.visible_refs():return
@@ -701,7 +731,7 @@ class ContentsPopup(QFrame):
             if isinstance(item,IconItem):item.set_selected(False)
             elif isinstance(item,FileRow):item.update()
         refs=self.visible_refs()
-        self._sync_body_visibility(refs);self.update_selection_actions();self.update_transfer_status()
+        self._sync_body_visibility(refs);self.update_selection_actions(refs);self.update_transfer_status()
 
     def open_category_menu(self):
         menu=AnimatedMenu(self);style_menu(menu)
@@ -823,19 +853,40 @@ class ContentsPopup(QFrame):
         self.update_selection_actions()
         self.shelf.touch()
 
-    def update_transfer_status(self):
+    def update_transfer_status(self, *, progress_only=False):
         self.shelf.transfer_rates.observe(self.shelf.content.transfers)
         count=len(self.shelf.content.transfers)
-        self.transfer_badge.setText('99+' if count>99 else str(count))
-        self._position_nav_counts()
-        self.category_buttons['uploading'].setAccessibleName(f'传输中的项目，共 {count} 项')
-        self._refresh_transfer_strip()
+        if not progress_only:
+            self._style_nav_count('uploading',count)
+            self.transfer_badge.setText('99+' if count>99 else str(count))
+            self._position_nav_counts()
+            self.category_buttons['uploading'].setAccessibleName(f'传输中的项目，共 {count} 项')
+        self._refresh_transfer_strip(progress_only=progress_only)
         self.preview.update_transfer_status()
-        if tuple(self.visible_refs()) != tuple(getattr(self,'_build_refs',())):self.rebuild()
+        if not progress_only and tuple(self.visible_refs())!=tuple(getattr(self,'_build_refs',())):self.rebuild()
 
-    def _refresh_transfer_strip(self):
+    def _style_nav_count(self,key,count):
+        from reference_widgets import css,palette
+        from native_ui_common import colors
+        from theme_accent import readable_ink
+        selected=key==self.scope
+        active_transfers=not selected and key=='uploading' and count
+        badge=self.nav_counts[key]
+        badge.set_background(palette()['rail_item'] if active_transfers else 'transparent')
+        styles=[]
+        for theme in ('dark','light'):
+            c=colors(theme)
+            ink=c['rail_active_ink'] if selected else c['rail_item_ink']
+            if active_transfers:ink=readable_ink(c['brand_accent'],c['rail_item'],ink)
+            styles.append(f"background:transparent;border:0;font:500 10px 'FlickDock UI';color:{ink};")
+        css(badge,*styles)
+
+    def _refresh_transfer_strip(self, *, progress_only=False):
         transfers=self.shelf.content.transfers
-        refs=[ref for ref in reversed(self.shelf.display_refs()) if ref in transfers]
+        if not progress_only or self._strip_order is None or self._strip_keys!=transfers.keys():
+            self._strip_order=tuple(ref for ref in reversed(self.shelf.display_refs()) if ref in transfers) if transfers else ()
+            self._strip_keys=frozenset(transfers)
+        refs=self._strip_order
         uploads=[ref for ref in refs if is_local_upload_transfer(transfers[ref])]
         self._strip_refs=(uploads or refs)[:1]
         self.transfer_strip.setVisible(bool(refs))
@@ -905,8 +956,7 @@ class ContentsPopup(QFrame):
 
     def _set_filters(self,scope,kind):
         changed=(scope,kind)!=(self.scope,self.type_filter)
-        if changed and self.isVisible() and self.shelf.manager.motion:
-            self.retirement.pause()
+        if changed:self._capture_file_motion('category')
         # All filtering and sidebar counts in this synchronous update share one
         # classification pass, including potentially expensive .ts probing.
         previous=getattr(self,'_category_snapshot',None)
@@ -989,6 +1039,7 @@ class ContentsPopup(QFrame):
         if getattr(self,'_render_signature',None)==signature:
             return
         self._read_cloud_statuses(refs)
+        self._strip_order=None
         self._render_signature=signature
         # Start preview resizing before measuring grid columns so they can use
         # the destination width from the very first file frame.
@@ -999,9 +1050,18 @@ class ContentsPopup(QFrame):
         if categories is None:categories={ref:content.category(ref) for ref in all_refs}
         scope_refs=[ref for ref in all_refs if (self.scope!='pinned' or self.is_pinned(ref)) and (self.scope!='uploading' or ref in content.transfers)]
         category_counts=Counter(categories[ref] for ref in scope_refs)
-        position=self.scroll.verticalScrollBar().value()
+        bar=self.scroll.verticalScrollBar()
+        position=bar.value()
         old_widgets=self._item_widgets
         row_type=IconItem if self.view_mode=='icons' else FileRow
+        mode_changed=bool(previous_signature and previous_signature[2]!=self.view_mode)
+        anchor=None
+        if mode_changed and position and self._build_refs:
+            old_grid=previous_signature[2]=='icons'
+            old_stride=GRID_CARD_HEIGHT_PX+8 if old_grid else FILE_ROW_HEIGHT_PX+6
+            old_columns=self._grid_columns if old_grid else 1
+            row,offset=divmod(position,old_stride)
+            anchor=self._build_refs[min(row*old_columns,len(self._build_refs)-1)],offset/old_stride
         same_layout=bool(previous_signature and previous_signature[:4]==signature[:4]
                          and all(isinstance(w,row_type) for w in old_widgets.values()))
         previous_metadata={row[0]:row[1:] for row in previous_signature[4]} if previous_signature else {}
@@ -1044,7 +1104,7 @@ class ContentsPopup(QFrame):
         self.selected.intersection_update(refs)
         if self.primary_selection not in self.selected: self.primary_selection=next((r for r in refs if r in self.selected),None)
         self.title.setText("FlickDock");self.count_label.setText(f"{len(all_refs)} 项")
-        from reference_widgets import css,icon,palette
+        from reference_widgets import icon,palette
         for key,button in self.scope_buttons.items():
             label=dict(self.SCOPES)[key]
             if key=='uploading':count=len(self.shelf.content.transfers)
@@ -1053,10 +1113,7 @@ class ContentsPopup(QFrame):
             button.setText(label)
             self.nav_counts[key].setText(str(count))
             selected=key==self.scope
-            from native_ui_common import colors as theme_colors
-            background='transparent' if selected else palette()['rail_item'] if key=='uploading' and count else 'transparent'
-            self.nav_counts[key].set_background(background)
-            css(self.nav_counts[key],*[f"background:transparent;border:0;font:500 10px 'FlickDock UI';color:{theme_colors(t)['rail_active_ink'] if selected else theme_colors(t)['brand_accent'] if (key=='uploading' and count) else theme_colors(t)['rail_item_ink']};" for t in ('dark','light')])
+            self._style_nav_count(key,count)
             glyph=button._reference_icon[0]
             icon_role='rail_active_ink' if selected else 'rail_item_ink'
             button._reference_icon=(glyph,icon_role);button.setIcon(icon(glyph,palette()[icon_role]))
@@ -1067,7 +1124,7 @@ class ContentsPopup(QFrame):
             control.setChecked(key==self.type_filter);control.setAccessibleName(f'{title}，{count} 项')
         self.clear_button.setEnabled(self.shelf.has_files())
         self._position_nav_counts()
-        virtual=len(refs)>=VIRTUAL_FILE_THRESHOLD
+        virtual=len(refs)>=VIRTUAL_FILE_THRESHOLD or (mode_changed and position>0)
         positioned=virtual or row_type is IconItem
         if same_layout:
             for ref in changed:
@@ -1122,14 +1179,23 @@ class ContentsPopup(QFrame):
             # viewport and the compositor paints every thumbnail per slice.
             self._reserve_rows_height()
             self.rows_layout.activate()
+            # Restore the destination scroll position before capturing its
+            # tiles or starting its timer. A shorter grid can clamp the old
+            # list position and must not end an already running transition.
+            if anchor and anchor[0] in self._virtual_index:
+                columns=self._grid_columns if row_type is IconItem else 1
+                stride=GRID_CARD_HEIGHT_PX+8 if row_type is IconItem else FILE_ROW_HEIGHT_PX+6
+                position=round((self._virtual_index[anchor[0]]//columns+anchor[1])*stride)
+            bar.setValue(position)
             positions,animate=self._layout_animation;self._layout_animation=None
             if self._file_entry_pending:
                 self.item_transitions.layout_pending=False;self.item_transitions.finish()
                 self._file_entry_pending=self.item_transitions.prepare_entrance(
                     enabled=True,mode_source=getattr(self,'_mode_source',None),
-                    mode=getattr(self,'_file_motion_kind','view'))
+                    mode=getattr(self,'_file_motion_kind','entry'))
             else:self.item_transitions.reflow(self._item_widgets,positions,enabled=animate)
             self._mode_source=None
+            self._file_motion_kind='entry'
             self._virtual_ready=True
             if self._virtual_rows:self._queue_visible_rows(schedule=False)
         # Four initial cards are enough to establish the endpoint. Remaining
@@ -1153,7 +1219,6 @@ class ContentsPopup(QFrame):
             self.empty_symbol.setPixmap(glyph_pixmap('shelf',42,ui_theme.color('secondary'),dpr=self.devicePixelRatioF()))
         self.restore_selected_preview()
         self._sync_body_visibility(refs)
-        self.scroll.verticalScrollBar().setValue(position)
         self.update_selection_actions()
 
     def _detach_rows_layout(self,layout):
@@ -1190,6 +1255,11 @@ class ContentsPopup(QFrame):
         elif ref in changed:widget.refresh_content()
         return widget
 
+    def _row_build_budget(self,ceiling):
+        clock=getattr(self.window(),'_display_frames',None)
+        if clock is None or not clock.refresh_hz:return ceiling
+        return min(ceiling,.45/clock.refresh_hz)
+
     def _append_batch(self,initial=False):
         if not initial and (self.shelf.content_transition_active() or not self.isVisible()): return
         # Constructing thumbnails, styling controls and activating their
@@ -1204,6 +1274,8 @@ class ContentsPopup(QFrame):
         # constructing rows below the fold.
         if not initial and not getattr(self,'_file_entry_pending',False) and self._interactive_motion_active():return
         start=time.perf_counter(); count=0
+        building_visible=getattr(self,'_file_entry_pending',False)
+        budget=self._row_build_budget(.003 if initial or building_visible else .008)
         while self._build_cursor<len(self._build_refs):
             index=self._build_cursor
             ref=self._build_refs[index];self._build_cursor+=1
@@ -1211,8 +1283,7 @@ class ContentsPopup(QFrame):
             self._build_append(index,ref);self._build_installed.add(ref);count+=1
             # One bounded construction slice per paint, instead of repainting
             # the complete composited surface after every one or two rows.
-            building_visible=getattr(self,'_file_entry_pending',False)
-            if count>=(4 if initial else 3 if building_visible else 6) or time.perf_counter()-start>=(.003 if initial or building_visible else .008): break
+            if count>=(4 if initial else 3 if building_visible else 6) or time.perf_counter()-start>=budget:break
         if getattr(self,'_file_entry_pending',False):
             self.rows_layout.activate()
             columns=getattr(self,'_grid_columns',1) if self.view_mode=='icons' else 1
@@ -1237,30 +1308,37 @@ class ContentsPopup(QFrame):
     def _visible_file_indices(self):
         columns=getattr(self,'_grid_columns',1) if self.view_mode=='icons' else 1
         row_height=(GRID_CARD_HEIGHT_PX+8 if self.view_mode=='icons' else FILE_ROW_HEIGHT_PX+6)
-        top=max(0,self.scroll.verticalScrollBar().value()//row_height-1)
+        count=len(self._build_refs)
+        last_row=max(0,(count-1)//columns)
+        top=min(last_row,max(0,self.scroll.verticalScrollBar().value()//row_height-1))
         rows=math.ceil(max(1,self.scroll.viewport().height())/row_height)+3
-        end=min(len(self._build_refs),(top+rows)*columns)
+        end=min(count,(top+rows)*columns)
         return top*columns,end,rows*columns
 
-    def _queue_visible_rows(self,*_,schedule=True):
+    def _queue_visible_rows(self,scroll_value=None,*,schedule=True):
         if not self._virtual_rows or not self._virtual_ready:return
-        start,end,visible=self._visible_file_indices();count=len(self._build_refs)
-        # Keep the visible range first, followed by one viewport of prefetch
-        # in either direction. No file content is needed to create the slots.
-        order=list(range(start,end))+list(range(end,min(count,end+visible)))+list(range(max(0,start-visible),start))
-        self._visible_queue=[index for index in order if self._build_refs[index] not in self._build_installed]
-        self._build_cursor=self._visible_queue[0] if self._visible_queue else count
+        window=self._visible_file_indices()
+        # Only a scroll signal supplies a value. Layout changes, identity
+        # remaps and transition captures must rebuild even for the same rows.
+        if scroll_value is None or window!=self._visible_window:
+            self._visible_window=window
+            start,end,visible=window
+            count=len(self._build_refs)
+            order=chain(range(start,min(count,end+visible)),range(max(0,start-visible),start))
+            self._visible_queue=deque(i for i in order if self._build_refs[i] not in self._build_installed)
+            self._build_cursor=self._visible_queue[0] if self._visible_queue else count
         if schedule and self._visible_queue and self.isVisible() and not self._blocking_file_load_motion() and not self._build_timer.isActive():
             self._build_timer.start(0)
 
     def _append_visible_batch(self,initial=False):
         if not initial and not getattr(self,'_file_entry_pending',False) and self._interactive_motion_active():return
         started=time.perf_counter();count=0
+        budget=self._row_build_budget(.003)
         while self._visible_queue:
-            index=self._visible_queue.pop(0);ref=self._build_refs[index]
+            index=self._visible_queue.popleft();ref=self._build_refs[index]
             if ref in self._build_installed:continue
             self._build_append(index,ref);self._build_installed.add(ref);count+=1
-            if count>=3 or time.perf_counter()-started>=.003:break
+            if count>=3 or time.perf_counter()-started>=budget:break
         start,end,visible=self._visible_file_indices()
         if getattr(self,'_file_entry_pending',False):
             self.rows_layout.activate()
@@ -1300,7 +1378,10 @@ class ContentsPopup(QFrame):
             if layout is not None:layout.activate()
         columns=getattr(self,'_grid_columns',1) if self.view_mode=='icons' else 1
         row_height=GRID_CARD_HEIGHT_PX+8 if self.view_mode=='icons' else FILE_ROW_HEIGHT_PX+6
-        count=min(OVERVIEW_TRANSITION_MAX_ITEMS,(math.ceil(max(1,self.scroll.viewport().height())/row_height)+1)*columns,len(self._build_refs))
+        height=max(1,self.scroll.viewport().height())
+        margins=self.rows_layout.contentsMargins()
+        visible_rows=math.ceil(max(1,height-margins.top())/row_height)
+        count=min(OVERVIEW_TRANSITION_MAX_ITEMS,visible_rows*columns,len(self._build_refs))
         self._build_timer.stop()
         for index in range(count):
             if self._build_refs[index] not in self._build_installed:
@@ -1325,9 +1406,10 @@ class ContentsPopup(QFrame):
         super().hideEvent(event)
 
     def chosen_refs(self):
+        if not self.selected:return []
         return [ref for ref in self.shelf.files['permanent'] if ref in self.selected]
 
-    def update_selection_actions(self):
+    def update_selection_actions(self,visible=None):
         self.shelf.surface_effect.invalidate_source()
         count=len(self.chosen_refs());busy=self.shelf.archive_job is not None
         self.preview.update_action_states()
@@ -1344,10 +1426,10 @@ class ContentsPopup(QFrame):
             control.setChecked(bool(direction))
             control.setToolTip(('正序' if direction==1 else '倒序' if direction==2 else '默认：最新添加在前')+' · 点击切换')
         if not self.sort_direction:self.sort_segment.clear_selection()
-        visible=self.visible_refs()
-        self.select_all_button.setText('弃选' if visible and all(ref in self.selected for ref in visible) else '全选')
-        from reference_widgets import css,colors
+        if visible is None:visible=self.visible_refs()
         deselect=bool(visible and all(ref in self.selected for ref in visible))
+        self.select_all_button.setText('弃选' if deselect else '全选')
+        from reference_widgets import css,colors
         css(self.select_all_button,*[f"QPushButton{{background:transparent;border:0;padding:5px 7px;font:12px 'FlickDock UI';color:{colors(t)['red'] if deselect else colors(t)['secondary']};}}" for t in ('dark','light')])
 
     def change_view_mode(self,key):
@@ -1379,21 +1461,27 @@ class ContentsPopup(QFrame):
         self.sync_view_mode()
 
     def sync_view_mode(self):
-        self.view_list.setChecked(self.view_mode=='list')
-        self.view_grid.setChecked(self.view_mode=='icons')
-        self.rebuild()
+        mode=self.view_mode
+        self.view_list.setChecked(mode=='list')
+        self.view_grid.setChecked(mode=='icons')
+        signature=getattr(self,'_render_signature',None)
+        if signature is None or signature[2]!=mode:
+            self.rebuild()
 
     def toggle_select_all_visible(self):
         refs=self.visible_refs()
         if refs and all(ref in self.selected for ref in refs):self.selected.difference_update(refs)
         else:self.selected.update(refs)
         self.primary_selection=next((r for r in refs if r in self.selected),None)
-        for item in self.rows_body.findChildren(FileRow):item.update()
-        self.restore_selected_preview()
-        self.update_selection_actions()
+        for ref,item in self._item_widgets.items():
+            if isinstance(item,IconItem):item.set_selected(ref in self.selected)
+            else:item.update()
+        self.restore_selected_preview(refs)
+        self.update_selection_actions(refs)
 
     def select_item(self,ref,toggle=False,extend=False):
         refs=self.visible_refs()
+        previous=self.selected.copy()
         if extend and self.primary_selection in refs and ref in refs:
             start,end=sorted((refs.index(self.primary_selection),refs.index(ref)))
             self.selected.update(refs[start:end+1])
@@ -1401,16 +1489,19 @@ class ContentsPopup(QFrame):
             if ref in self.selected: self.selected.remove(ref)
             else: self.selected.add(ref)
         elif ref not in self.selected: self.selected={ref}
-        self.primary_selection=ref if ref in self.selected else next((r for r in self.visible_refs() if r in self.selected),None)
-        self.restore_selected_preview()
-        for item in self.rows_body.findChildren(QWidget):
-            if hasattr(item,'set_selected'): item.set_selected(item.path in self.selected)
-            elif isinstance(item,FileRow): item.update()
-        self.update_selection_actions()
+        self.primary_selection=ref if ref in self.selected else next((r for r in refs if r in self.selected),None)
+        self.restore_selected_preview(refs)
+        for changed in previous.symmetric_difference(self.selected):
+            item=self._item_widgets.get(changed)
+            if item is not None:
+                if hasattr(item,'set_selected'):item.set_selected(changed in self.selected)
+                else:item.update()
+        self.update_selection_actions(refs)
 
-    def restore_selected_preview(self):
+    def restore_selected_preview(self,visible=None):
         chosen=self.chosen_refs()
-        if self.primary_selection not in self.visible_refs():
+        if visible is None:visible=self.visible_refs()
+        if self.primary_selection not in visible:
             self.preview.clear_preview();self._preview_metadata={};return
         if self._narrow_layout and not self._narrow_preview:return
         if len(chosen)>1:self.preview.show_group(chosen)

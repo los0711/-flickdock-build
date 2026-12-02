@@ -9,6 +9,9 @@ on:
       desktop_checks:
         type: boolean
         default: false
+      finder_checks:
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       test_build:
@@ -17,6 +20,10 @@ on:
         default: false
       desktop_checks:
         description: Validate the desktop redesign alongside the native packaging checks
+        type: boolean
+        default: false
+      finder_checks:
+        description: Drag real Finder files into the app extracted from the generated installer
         type: boolean
         default: false
   push:
@@ -30,7 +37,98 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  windows-native:
+    if: github.repository == 'los0711/-flickdock-build'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    env:
+      PYTHONUTF8: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install the Windows runtime for native checks
+        run: python -m pip install -r requirements.txt
+      - name: Measure the previous Windows drag implementation with the same rig
+        if: github.ref_name == 'ci-clipboard-files-win-drag-1840'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $baseline = Join-Path $env:RUNNER_TEMP FlickDockDragBaseline
+          git worktree add --detach $baseline HEAD~1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item ci_windows_drag_preview.py -Destination $baseline
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP FlickDockDragProfile-Baseline
+          $env:LOCALAPPDATA = $env:APPDATA
+          python (Join-Path $baseline ci_windows_drag_preview.py) driver (Join-Path $env:RUNNER_TEMP FlickDockDrag-baseline)
+      - name: Drag a file through the native OLE preview and measure paint cadence
+        shell: pwsh
+        run: |
+          foreach ($count in 0, 100) {
+            $env:APPDATA = Join-Path $env:RUNNER_TEMP "FlickDockDragProfile-$count"
+            $env:LOCALAPPDATA = $env:APPDATA
+            python ci_windows_drag_preview.py driver (Join-Path $env:RUNNER_TEMP "FlickDockDrag-$count") $count
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Paste native text, image and file payloads into a separate process
+        if: always()
+        shell: pwsh
+        run: python ci_clipboard_history_native.py driver (Join-Path $env:RUNNER_TEMP FlickDockHistory)
+      - name: Retain the Windows frame timings
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-native-drag-preview
+          path: ${{ runner.temp }}/FlickDockDrag-*/drag-preview.json
+          retention-days: 3
+
+  native:
+    runs-on: macos-15
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - name: Install native checks
+        run: python -m pip install -r requirements.txt 'pyobjc-framework-Quartz>=11,<13'
+      - name: Regress saved screenshots and permission identity
+        run: |
+          QT_QPA_PLATFORM=offscreen python -m unittest test_local_clipboard_history.LocalClipboardStoreTests test_local_clipboard_history.NativeHistoryImageTests -v
+          QT_QPA_PLATFORM=offscreen python ci_mac_clipboard_offscreen.py
+          QT_QPA_PLATFORM=offscreen python -m unittest test_saved_screenshots test_mac_permissions_v1821 test_clipboard_sync_v1819 test_stability_v1822.PermissionRecoveryTests test_window_zoom_v1824 -q
+      - name: Exercise native file events and movable permission window
+        run: |
+          profile="$(mktemp -d "$RUNNER_TEMP/saved-native.XXXXXX")"
+          APPDATA="$profile" HOME="$profile" XDG_CONFIG_HOME="$profile" QT_QPA_PLATFORM=cocoa python verify_saved_screenshots.py --verify-saved-screenshots "$profile/source.json"
+          cp "$profile/source.json" saved-screenshots-source.json
+      - name: Paste native text and screenshot images into an independent app
+        run: QT_QPA_PLATFORM=cocoa python ci_clipboard_history_native.py driver "$RUNNER_TEMP/history-native-test"
+      - name: Verify native utility controls before packaging
+        run: python ci_utility_windows.py --output "$RUNNER_TEMP/native-utility-source.json"
+      - name: Retain native proof
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mac-saved-screenshot-native
+          path: |
+            saved-screenshots-source.json
+            ${{ runner.temp }}/saved-native.*/source.json
+          retention-days: 3
+
   build:
+    needs: native
     # The user explicitly authorized this existing public GitHub build mirror.
     # The canonical Gitee source repository remains private.
     if: github.repository == 'los0711/-flickdock-build'
@@ -55,7 +153,7 @@ jobs:
       - name: Verify QuickTime output and hardware acceleration
         run: |
           python - <<'PY'
-          import hashlib,io,urllib.request,zipfile
+          import hashlib,io,shutil,urllib.request,zipfile
           from pathlib import Path
           url='https://files.pythonhosted.org/packages/40/5c/f3d8a657d362cc93b81aab8feda487317da5b5d31c0e1fdfd5e986e55d17/imageio_ffmpeg-0.6.0-py3-none-macosx_11_0_arm64.whl'
           with urllib.request.urlopen(url,timeout=90) as response: archive=response.read(21113892)
@@ -63,6 +161,9 @@ jobs:
           with zipfile.ZipFile(io.BytesIO(archive)) as bundle: binary=bundle.read('imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-v7.1')
           assert len(binary)==49368728 and hashlib.sha256(binary).hexdigest()=='6d175a4743ca50256e89a8cdd731100f9cee33bd79aeea46894d209410dc6617'
           path=Path('assets/video-tools/ffmpeg');path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(binary);path.chmod(0o755)
+          cache=Path.home()/'Library/Application Support/FlickDock/video-runtime'/'6d175a4743ca50256e89a8cdd731100f9cee33bd79aeea46894d209410dc6617'
+          cache.mkdir(parents=True,exist_ok=True)
+          shutil.copy2(path,cache/'ffmpeg')
           PY
           FLICKDOCK_TEST_FFMPEG="$PWD/assets/video-tools/ffmpeg" python -m unittest test_video_compatibility -v
           python ci_mac_video_compat.py
@@ -76,6 +177,21 @@ jobs:
           fi
           if [ '${{ inputs.desktop_checks }}' = 'true' ]; then args+=(--desktop-checks); fi
           python build_macos.py "${args[@]}"
+      - name: Drag real Finder fixtures to the application from the installer
+        if: inputs.finder_checks
+        run: |
+          set -eu
+          stage="$(mktemp -d "$RUNNER_TEMP/finder-pkg.XXXXXX")"
+          mkdir "$stage/profile"
+          swiftc ci_finder_element.swift -o "$stage/finder-element"
+          pkgutil --expand-full "../outputs/FlickDock-$(python -c 'from app_version import APP_VERSION; print(APP_VERSION)')-macOS-${{ matrix.arch }}.pkg" "$stage/expanded"
+          binary="$(find "$stage/expanded" -type f -path '*/FlickDock.app/Contents/MacOS/FlickDock' -print -quit)"
+          test -x "$binary"
+          status=0
+          HOME="$stage/profile" QT_QPA_PLATFORM=cocoa FLICKDOCK_FINDER_AX="$stage/finder-element" \
+            "$binary" --verify-finder-magnetic "$stage/report.json" || status=$?
+          if [ -f "$stage/report.json" ]; then cp "$stage/report.json" "../outputs/mac-finder-${{ matrix.arch }}.json"; fi
+          exit "$status"
       - name: Verify frozen desktop widgets in Cocoa
         if: inputs.desktop_checks
         run: |
@@ -100,6 +216,11 @@ jobs:
           assert translator['ok'] and translator['frozen'] and translator['version']==APP_VERSION,translator
           assert translator['mac_leading_controls'],translator
           PY
+      - name: Verify saved screenshot history from packaged Cocoa application
+        run: |
+          profile="$(mktemp -d "$RUNNER_TEMP/frozen-saved.XXXXXX")"
+          APPDATA="$profile" HOME="$profile" XDG_CONFIG_HOME="$profile" QT_QPA_PLATFORM=cocoa dist/FlickDock.app/Contents/MacOS/FlickDock --verify-saved-screenshots "$profile/frozen.json"
+          cp "$profile/frozen.json" ../outputs/mac-saved-screenshots-arm64.json
       - name: Verify Keychain startup, automatic update, cached retry and completed notice
         run: build/macos-venv/bin/python -m unittest test_account_security_v180 test_mac_updates test_update_macos_controller test_update_macos test_update_resume_v1821 test_update_notice_v1813 test_shelf_live_v1821 test_utility_feedback_v1828 -q
       - name: Inspect packaged network permission identity without changing macOS security
@@ -136,7 +257,7 @@ jobs:
         run: >-
           build/macos-venv/bin/python -m unittest test_display_frames test_tooltips_v1837
           test_scroll_motion_v1837.ScrollTests test_edge_magnetic_v1839.FieldGeometryTests
-          test_lan_dialog_v183.LanDialogTests.test_mac_activity_cards_stay_fixed_while_history_scrolls
+          test_lan_dialog_v183.LanDialogTests.test_activity_cards_only_scroll_their_own_rows
           test_glass_ui_v1839.OverviewMotionTests.test_transparent_selection_endpoints_do_not_darken_the_shared_circle -q
       - name: Verify capsule styles and copied artwork from the frozen application
         run: QT_QPA_PLATFORM=cocoa dist/FlickDock.app/Contents/MacOS/FlickDock --verify-notices --verify-output "../outputs/mac-notices-${{ matrix.arch }}.json"
@@ -205,11 +326,15 @@ jobs:
           import shutil
           source, target = Path('../outputs'), Path('ci-output')
           target.mkdir()
-          for pattern in ('FlickDock-*-macOS-${{ matrix.arch }}.zip', 'FlickDock-*-macOS-${{ matrix.arch }}.dmg', 'FlickDock-*-macOS-${{ matrix.arch }}.pkg', 'mac-build-*-${{ matrix.arch }}.json', 'mac-cloud-${{ matrix.arch }}.json', 'mac-lan-${{ matrix.arch }}.json', 'mac-video-${{ matrix.arch }}.json', 'mac-utility-${{ matrix.arch }}.json', 'mac-network-${{ matrix.arch }}.json', 'mac-notices-${{ matrix.arch }}.json', 'mac-update-runtime-${{ matrix.arch }}.json', 'mac-video-compositor-${{ matrix.arch }}.json', 'mac-media-compositor-${{ matrix.arch }}.json'):
+          for pattern in ('FlickDock-*-macOS-${{ matrix.arch }}.zip', 'FlickDock-*-macOS-${{ matrix.arch }}.dmg', 'FlickDock-*-macOS-${{ matrix.arch }}.pkg', 'mac-build-*-${{ matrix.arch }}.json', 'mac-cloud-${{ matrix.arch }}.json', 'mac-lan-${{ matrix.arch }}.json', 'mac-video-${{ matrix.arch }}.json', 'mac-utility-${{ matrix.arch }}.json', 'mac-network-${{ matrix.arch }}.json', 'mac-notices-${{ matrix.arch }}.json', 'mac-update-runtime-${{ matrix.arch }}.json', 'mac-video-compositor-${{ matrix.arch }}.json', 'mac-media-compositor-${{ matrix.arch }}.json', 'mac-saved-screenshots-${{ matrix.arch }}.json'):
               files = list(source.glob(pattern))
               assert len(files) == 1, (pattern, files)
               for path in files:
                   shutil.copy2(path, target / path.name)
+          if '${{ inputs.finder_checks }}' == 'true':
+              path = source / 'mac-finder-${{ matrix.arch }}.json'
+              assert path.is_file()
+              shutil.copy2(path, target / path.name)
           PY
       - name: Retain build artifacts for verification
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

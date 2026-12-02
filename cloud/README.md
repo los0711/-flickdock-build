@@ -31,3 +31,22 @@ The current receiving-code contract is four uppercase characters containing both
 `POST /v1/clipboard/:id/delivery` records only delivery metadata for the current committed clipboard ID and SHA-256. The originating device may register a plan of active account devices and routes; a receiving device may acknowledge only itself, after saving, checking and applying the content. Routes are `lan`, `p2p`, `relay` and `cloud`. Duplicate acknowledgements do not write or notify again. The account WebSocket sends a separate `clipboard_delivery` event; it never republishes the clipboard version or reads an R2 body. `GET /v1/clipboard` includes the latest receipt snapshot for reconnect recovery. Replacing or expiring the slot discards its old receipt snapshot.
 
 Publishing an installer or deploying this service is a separate operation. The build-only review workflow does not deploy these protocol changes.
+
+## 服务配置后台
+
+后台通过官网 Worker 的服务绑定访问云端，在官网同源的 `/admin` 提供页面与 API。Cloudflare Access 仅保护该路径和子路径。Worker 同时校验原始 Access 签名、租户、应用受众、有效期和单一管理员邮箱。通过其他主机直接访问后台将得到 404。官网公开页面、下载和原有客户端接口沿用现有入口。
+
+配置步骤
+
+1. 在官网所在的 Cloudflare Zero Trust 租户创建自托管应用。目的地是 `flickdock.cc.cd/admin`，同时覆盖 `/admin/` 下的页面、资源和 API。Allow 策略只包含指定管理员的邮箱，并启用该邮箱可使用的登录方式。未经登录时检查首页、`/admin` 和 `/admin/api/config`，确认仅后台入口要求验证。
+2. 为云端 Worker 设置 `SERVICE_ADMIN_ORIGIN`（官网 HTTPS 源，不带路径或尾斜杠）、`SERVICE_ADMIN_ACCESS_ISSUER`（该租户的 `https://<team>.cloudflareaccess.com`）、`SERVICE_ADMIN_ACCESS_AUD`（后台应用 AUD）、`SERVICE_ADMIN_EMAIL`（单一登录邮箱）和 `SERVICE_CONFIG_SECRET`（独立随机 32 字节，以 64 位十六进制配置为 Worker Secret）。保管该加密密钥以便后续读取现有版本。
+3. 翻译默认接受 DeepSeek、OpenAI、OpenRouter 的 HTTPS 源，语音默认接受 BreezeBlue。要接其他服务，配置 `SERVICE_TRANSLATION_ORIGINS` 或 `SERVICE_SPEECH_ORIGINS`，填写逗号分隔的完整 HTTPS 源。翻译支持 Chat Completions 和使用 `text`、`target_language` 的 `/v1/translate` 接口。专用接口处理普通和增量翻译，润色和划词对齐需要支持 Chat Completions 的服务。语音使用 BreezeBlue 兼容的音色目录及带时间戳的音频接口。
+
+在管理后台应用第一版配置前，可用 Worker 变量 `TRANSLATION_PRIMARY_ENDPOINT`、`TRANSLATION_PRIMARY_MODEL` 和 Worker Secret `TRANSLATION_PRIMARY_API_KEY` 设置主翻译服务。接口域名必须在 `SERVICE_TRANSLATION_ORIGINS` 中。已有的 `DEEPSEEK_API_KEY` 提供备用翻译及润色、划词对齐服务。
+4. 对当前 D1 先检查迁移记录，在授权后应用 `0009_service_configuration.sql`，发布云端 Worker 再发布同仓库匹配的官网 Worker。保留既有绑定、密钥和客户端路由。未应用后台配置时仍使用原来的环境变量配置。首次上线后，用管理员登录验证后台，用未登录会话验证拒绝访问，并检查公开健康页和下载仍可访问。
+
+编辑后点击「测试草稿」会向各已启用接口发送短固定内容。只有通过的草稿可在 10 分钟内应用。应用和回退都进行版本检查，旧页面无法覆盖新配置。后台读取配置时只返回密钥是否存在。D1 加密保存生效版、上一版和测试草稿，回退恢复上一版的完整地址、密钥、模型和默认音色。
+
+翻译、润色、分段翻译和划词对齐优先尝试主接口。限流、密钥失效、不可用、超时或无效译文触发一次备接口尝试。取消、内容限制和普通请求格式错误维持原有处理。应用后每小时自动运行小样本文字与语音检查，结果供后台查看。测试请求是否计费以供应商规则为准。
+
+验证命令：`npm run typecheck`、`npm run test:service-admin`、`node test/translation-route.mjs`、`node test/speech-route.mjs`。官网路由使用 `npm --prefix website run check`（从仓库根目录执行）。

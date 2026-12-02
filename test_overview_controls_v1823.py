@@ -177,6 +177,7 @@ class OverviewControlsTests(unittest.TestCase):
     def test_compact_entry_prewarms_overview_without_showing_or_mutating_content(self):
         self.shelf.hide();self.settings.update(trigger_view='compact')
         before=list(self.shelf.files['permanent'])
+        self.manager._utility_prewarm_blocked=lambda:False
         ShelfManager.warm_overview(self.manager);fixture.flush()
         self.assertIsNotNone(self.shelf.popup);self.assertFalse(self.shelf.popup.isVisible())
         self.assertEqual(self.shelf.files['permanent'],before)

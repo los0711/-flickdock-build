@@ -22,7 +22,7 @@ from PySide6.QtGui import QKeySequence, QColor, QFont, QFontDatabase, QPainter, 
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
                                QGraphicsDropShadowEffect, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                                QVBoxLayout, QGridLayout, QKeySequenceEdit, QScrollArea, QWidget, QSizePolicy,
-                               QAbstractSpinBox, QPlainTextEdit, QSlider, QSpinBox, QColorDialog, QStyledItemDelegate, QLayout)
+                               QAbstractSpinBox, QPlainTextEdit, QSlider, QSpinBox, QColorDialog, QStyledItemDelegate, QLayout, QWidgetItem, QStackedLayout)
 from PySide6.QtWidgets import QStyle, QStyleOptionButton, QStyleOptionViewItem, QProxyStyle, QListView, QListWidget
 from PySide6.QtSvg import QSvgRenderer
 
@@ -118,7 +118,7 @@ def _scroll_settings_instead(widget, event):
             viewport = ancestor.viewport()
             forwarded = QWheelEvent(QPointF(viewport.mapFromGlobal(event.globalPosition().toPoint())),
                 event.globalPosition(), event.pixelDelta(), event.angleDelta(), event.buttons(),
-                event.modifiers(), event.phase(), event.inverted())
+                event.modifiers(), event.phase(), event.inverted(), event.source(), event.pointingDevice())
             QCoreApplication.sendEvent(viewport, forwarded)
             event.accept()
             return
@@ -185,8 +185,7 @@ class SettingsComboBox(QComboBox):
         from native_ui_common import prepare_combo_popup,show_rounded_combo
         c=ui_colors('dark' if self.dark else 'light')
         prepare_combo_popup(popup,self.view(),c,margin=1)
-        self.view().setStyleSheet(
-            f"QListView{{background:transparent;color:{c['text']};"
+        style=(f"QListView{{background:transparent;color:{c['text']};"
             "border:0;padding:5px;outline:0;}"
             "QListView::item{border:0;background:transparent;padding:5px 10px;margin:1px 0;}"
             f"QListView::item:selected{{background:transparent;color:{c['text']};}}"
@@ -194,6 +193,7 @@ class SettingsComboBox(QComboBox):
             "QScrollBar::handle:vertical{background:transparent;min-height:20px;}"
             "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
             "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:transparent;}")
+        if style!=self.view().styleSheet():self.view().setStyleSheet(style)
         show_rounded_combo(self,super().showPopup)
 
     def paintEvent(self, event):
@@ -289,7 +289,7 @@ class _SliderValueBubble(QWidget):
         center=QPointF(self.width()/2,self.height()-10)
         lag=slider._bubble_x.values['x']-slider._handle.values['x']
         shifted=center+QPointF(max(-12.,min(12.,lag)),-36*lift)
-        font=reference_font();font.setPixelSize(11);painter.setFont(font)
+        font=reference_font();font.setPixelSize(10);painter.setFont(font)
         value=slider._value_text()
         radius=max(13.,min(27.,painter.fontMetrics().horizontalAdvance(value)/2+7))
         diameter=2*radius*(.5+.5*lift)
@@ -506,7 +506,7 @@ class UpdateActivityBar(QWidget):
         self.dark = False
         self._clock = QElapsedTimer()
         from display_frames import FramePulse
-        self._timer = FramePulse(self)
+        self._timer = FramePulse(self,follow_refresh_rate=True)
         self._timer.timeout.connect(self.update)
         self.hide()
 
@@ -808,13 +808,20 @@ class SettingsStore(QObject):
     def translation_enabled(self):return self._data['translation_enabled']
 
     @property
+    def live_editor_translation_enabled(self):return self._data['live_editor_translation_enabled']
+
+    @property
     def translation_target(self):return self._data['translation_target']
+
+    @property
+    def translation_rules(self):return dict(self._data['translation_rules'])
 
     def __init__(self, base: Path, parent: QObject | None = None):
         super().__init__(parent)
         self._write_lock=threading.RLock()
         self._worker_changed.connect(self.changed.emit,Qt.QueuedConnection)
         self._preference_writer=None
+        self._clipboard_history_storage=None
         self.base = Path(base).resolve()
         self.path = self.base / "settings.json"
         from magnetic_settings import defaults as magnetic_defaults
@@ -822,8 +829,11 @@ class SettingsStore(QObject):
                       "capture_mode": "reference", "keep_empty_handle": True,
                       "sync_upload_enabled": True, "sync_receive_enabled": True,
                       "clipboard_sync_enabled": True, "clipboard_notice_seen": False, "clipboard_success_notice": True,
+                      "clipboard_history_enabled": True, "clipboard_history_dir": str(self.base),
                       "video_link_prompt": True, "video_download_dir": str(self.base / "videos"),
                       "translation_enabled": True, "translation_target": "zh",
+                      "live_editor_translation_enabled": False,
+                      "translation_rules": {},
                       "trigger_view": "compact", "shake_sensitivity": DEFAULT_SHAKE_SENSITIVITY,
                       "view_mode": "list", "shelf_shortcut": SHELF_SHORTCUT,
                       "overview_shortcut": OVERVIEW_SHORTCUT, "dock_edge": "right",
@@ -852,6 +862,9 @@ class SettingsStore(QObject):
                     if candidate.is_absolute():
                         self._data["capture_dir"] = str(candidate)
                 lan_directory = data.get("lan_receive_dir")
+                history_directory=data.get('clipboard_history_dir')
+                if isinstance(history_directory,str) and Path(history_directory).is_absolute():
+                    self._data['clipboard_history_dir']=history_directory
                 if isinstance(lan_directory, str) and lan_directory.strip():
                     candidate = Path(os.path.expandvars(lan_directory)).expanduser()
                     if candidate.is_absolute():
@@ -862,10 +875,12 @@ class SettingsStore(QObject):
                 if isinstance(video_directory,str) and video_directory.strip():
                     candidate=Path(os.path.expandvars(video_directory)).expanduser()
                     if candidate.is_absolute():self._data['video_download_dir']=str(candidate)
-                from translation_languages import TARGETS
+                from translation_languages import TARGETS, translation_rules
+                try:self._data['translation_rules']=translation_rules(data.get('translation_rules',{}))
+                except ValueError:self._data['translation_rules']={}
                 target=data.get('translation_target')
                 if isinstance(target,str) and target in TARGETS:self._data['translation_target']=target
-                for name in ("sync_upload_enabled", "sync_receive_enabled", "clipboard_sync_enabled", "clipboard_notice_seen", "clipboard_success_notice", "automatic_updates", "video_link_prompt", "translation_enabled"):
+                for name in ("sync_upload_enabled", "sync_receive_enabled", "clipboard_sync_enabled", "clipboard_notice_seen", "clipboard_success_notice", "clipboard_history_enabled", "automatic_updates", "video_link_prompt", "translation_enabled", "live_editor_translation_enabled"):
                     if isinstance(data.get(name), bool):
                         self._data[name] = data[name]
                 if data.get("capture_mode") in CAPTURE_MODES:
@@ -962,6 +977,22 @@ class SettingsStore(QObject):
     @property
     def clipboard_success_notice(self) -> bool:
         return self._data["clipboard_success_notice"]
+
+    @property
+    def clipboard_history_enabled(self) -> bool:
+        return self._data["clipboard_history_enabled"]
+
+    @property
+    def clipboard_history_dir(self) -> str:
+        return self._data['clipboard_history_dir']
+
+    @_serialized_preferences
+    def clipboard_history_storage(self):
+        if self._clipboard_history_storage is None:
+            from clipboard_history_store import ClipboardHistoryStore
+            self._clipboard_history_storage=ClipboardHistoryStore(self.clipboard_history_dir,
+                profile_root=self.base,include_file_references=sys.platform!='darwin')
+        return self._clipboard_history_storage
 
     @property
     def clipboard_notice_seen(self) -> bool:
@@ -1062,14 +1093,25 @@ class SettingsStore(QObject):
             raise ValueError("无法写入这个文件夹，请选择可写入的位置。") from error
         return directory.resolve()
 
+    def update(self, *, clipboard_history_dir=None, **values) -> bool:
+        if clipboard_history_dir is None:
+            return self._update_values(**values)
+        directory=self._validate_directory(clipboard_history_dir)
+        # The bulk copy only locks history I/O. A tray or shelf preference
+        # changed on the GUI thread can commit while the disk worker is copying.
+        return self.clipboard_history_storage().relocate(directory,
+            lambda:self._update_values(clipboard_history_dir=str(directory),**values))
+
     @_serialized_preferences
-    def update(self, *, theme=None, accent_color=None, capture_dir=None, autostart=None, view_mode=None,
+    def _update_values(self, *, theme=None, accent_color=None, capture_dir=None, autostart=None, view_mode=None,
                shelf_shortcut=None, overview_shortcut=None, dock_edge=None,
                dock_position=None, dock_length=None, dock_thickness=None,
                trigger_visible=None, dock_color=None, dock_opacity=None,
                capture_mode=None, keep_empty_handle=None, trigger_view=None,
                shake_sensitivity=None, sync_upload_enabled=None, translation_enabled=None, translation_target=None,
-               sync_receive_enabled=None, clipboard_sync_enabled=None, clipboard_notice_seen=None, clipboard_success_notice=None, display_triggers=None, automatic_updates=None, video_link_prompt=None, video_download_dir=None, magnetic_edges=None) -> bool:
+               translation_rules=None, live_editor_translation_enabled=None,
+               sync_receive_enabled=None, clipboard_sync_enabled=None, clipboard_notice_seen=None, clipboard_success_notice=None,
+               clipboard_history_enabled=None, clipboard_history_dir=None, display_triggers=None, automatic_updates=None, video_link_prompt=None, video_download_dir=None, magnetic_edges=None) -> bool:
         candidate = dict(self._data)
         if magnetic_edges is not None:
             from magnetic_settings import validate as validate_magnetic
@@ -1077,6 +1119,9 @@ class SettingsStore(QObject):
         if accent_color is not None:
             from theme_accent import normalize
             candidate['accent_color']=normalize(accent_color)
+        if translation_rules is not None:
+            from translation_languages import translation_rules as validate_rules
+            candidate['translation_rules']=validate_rules(translation_rules)
         if translation_target is not None:
             from translation_languages import TARGETS
             if translation_target not in TARGETS:raise ValueError('请选择有效的翻译目标语言。')
@@ -1092,6 +1137,8 @@ class SettingsStore(QObject):
             candidate["capture_dir"] = str(self._validate_directory(capture_dir))
         if video_download_dir is not None:
             candidate['video_download_dir']=str(self._validate_directory(video_download_dir))
+        if clipboard_history_dir is not None:
+            candidate['clipboard_history_dir']=clipboard_history_dir
         if capture_mode is not None:
             if capture_mode not in CAPTURE_MODES:
                 raise ValueError("请选择快捷方式或复制到保存位置。")
@@ -1105,8 +1152,10 @@ class SettingsStore(QObject):
                             ("clipboard_sync_enabled", clipboard_sync_enabled),
                             ("clipboard_notice_seen", clipboard_notice_seen),
                             ("clipboard_success_notice", clipboard_success_notice),
+                            ("clipboard_history_enabled",clipboard_history_enabled),
                             ("video_link_prompt", video_link_prompt),
                             ("translation_enabled", translation_enabled),
+                            ("live_editor_translation_enabled", live_editor_translation_enabled),
                             ("automatic_updates", automatic_updates)):
             if value is not None:
                 if not isinstance(value, bool):
@@ -1161,7 +1210,7 @@ class SettingsStore(QObject):
         if startup_requested:
             candidate["startup_initialized"] = True
         changed = candidate != self._data
-        startup_changed = self._commit(candidate,
+        startup_changed=self._commit(candidate,
             _startup_registration(candidate["autostart"]) if startup_requested else _NO_STARTUP_CHANGE,
             startup_explicit=startup_requested)
         return changed or startup_changed
@@ -1188,7 +1237,11 @@ class SettingsStore(QObject):
                 startup_changed = status.changed
                 if status.enabled != candidate["autostart"]:
                     raise OSError(status.reason or "登录启动未能保存，请重试。")
-            os.replace(temporary, self.path)
+            if candidate['clipboard_history_dir']!=self.clipboard_history_dir:
+                from clipboard_history_store import replace_history_file
+                replace_history_file(temporary,self.path)
+            else:
+                os.replace(temporary, self.path)
         except Exception:
             if startup_changed and startup_backend is not None and startup_snapshot is not None:
                 startup_backend.write(startup_snapshot[0])
@@ -1269,10 +1322,10 @@ class ThirdPartyDialog(QDialog):
         background,surface,ink,hover=c['dialog_surface'],c['card'],c['text'],c['hover']
         self.setStyleSheet(f"""
             QDialog#flickdockLicenses {{background:{background};color:{ink};}}
-            QDialog#flickdockLicenses QLabel {{color:{ink};background:transparent;font-size:14px;}}
-            QDialog#flickdockLicenses QLabel#licenseTitle {{font-size:22px;font-weight:600;}}
-            QDialog#flickdockLicenses QPlainTextEdit {{background:{surface};color:{ink};border:1px solid {c['border']};border-radius:{c['radius_card']}px;padding:12px;font-size:13px;selection-background-color:{c['action']};selection-color:{c['on_action']};}}
-            QDialog#flickdockLicenses QComboBox, QDialog#flickdockLicenses QPushButton {{background:{surface};color:{ink};border:1px solid transparent;border-radius:{c['radius_control']}px;padding:7px 10px;font-size:13px;}}
+            QDialog#flickdockLicenses QLabel {{color:{ink};background:transparent;font-size:13px;}}
+            QDialog#flickdockLicenses QLabel#licenseTitle {{font-size:21px;font-weight:600;}}
+            QDialog#flickdockLicenses QPlainTextEdit {{background:{surface};color:{ink};border:1px solid {c['border']};border-radius:{c['radius_card']}px;padding:12px;font-size:12px;selection-background-color:{c['action']};selection-color:{c['on_action']};}}
+            QDialog#flickdockLicenses QComboBox, QDialog#flickdockLicenses QPushButton {{background:{surface};color:{ink};border:1px solid transparent;border-radius:{c['radius_control']}px;padding:7px 10px;font-size:12px;}}
             QDialog#flickdockLicenses QComboBox QAbstractItemView {{background:{surface};color:{ink};selection-background-color:{hover};selection-color:{ink};}}
             QDialog#flickdockLicenses QComboBox::drop-down {{border:0;width:28px;}}
             QDialog#flickdockLicenses QComboBox::down-arrow {{image:none;}}
@@ -1303,8 +1356,12 @@ class ReferenceModalDialog(QDialog):
     Paint the backing explicitly: a stylesheet radius alone does not make a
     top-level QWidget's native rectangular backing transparent on both OSes.
     """
-    def __init__(self, parent=None, *, surface_width=390, modal=False, animate=True):
-        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+    def __init__(self, parent=None, *, surface_width=390, modal=False, animate=True, utility_chrome=False):
+        flags=Qt.WindowType.Dialog|Qt.WindowType.FramelessWindowHint
+        if utility_chrome:
+            from window_chrome import utility_window_flags
+            flags=utility_window_flags(flags)
+        super().__init__(parent,flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAutoFillBackground(False)
         self.setModal(modal)
@@ -1466,11 +1523,11 @@ class AuthorDialog(ReferenceModalDialog):
         ink,secondary,edge,hover=(c[k] for k in ('text','secondary','border','hover'))
         self.setStyleSheet(f"""
             QDialog#flickdockAuthor,QDialog#flickdockAuthor QFrame#referenceModalSurface {{background:transparent;color:{ink};border:0;}}
-            QDialog#flickdockAuthor QLabel {{background:transparent;color:{ink};font-size:12px;}}
-            QDialog#flickdockAuthor QLabel#authorTitle,QDialog#flickdockAuthor QLabel#authorProduct {{font-size:14px;font-weight:600;}}
-            QDialog#flickdockAuthor QLabel#authorName {{font-size:12px;color:{secondary};}}
-            QDialog#flickdockAuthor QLabel#authorLicenseSummary {{font-size:11px;background:{surface};border:0;border-radius:{c['radius_card']}px;padding:12px;}}
-            QDialog#flickdockAuthor QPushButton {{background:{surface};color:{ink};border:0;border-radius:{c['radius_control']}px;padding:6px 12px;font-size:12px;}}
+            QDialog#flickdockAuthor QLabel {{background:transparent;color:{ink};font-size:11px;}}
+            QDialog#flickdockAuthor QLabel#authorTitle,QDialog#flickdockAuthor QLabel#authorProduct {{font-size:13px;font-weight:600;}}
+            QDialog#flickdockAuthor QLabel#authorName {{font-size:11px;color:{secondary};}}
+            QDialog#flickdockAuthor QLabel#authorLicenseSummary {{font-size:10px;background:{surface};border:0;border-radius:{c['radius_card']}px;padding:12px;}}
+            QDialog#flickdockAuthor QPushButton {{background:{surface};color:{ink};border:0;border-radius:{c['radius_control']}px;padding:6px 12px;font-size:11px;}}
             QDialog#flickdockAuthor QPushButton#authorClose {{background:transparent;border-radius:8px;padding:0;}}
             QDialog#flickdockAuthor QPushButton#authorDone {{background:{c['action']};color:{c['on_action']};}}
             QDialog#flickdockAuthor QPushButton#authorDone:hover {{background:{c['action_hover']};}}
@@ -1499,6 +1556,25 @@ class SettingsSurface(QFrame):
         painter.end()
 
 
+class _SettingsScrollBody(QWidget):
+    """Opaque document backing so Qt can move already painted pixels."""
+    def __init__(self, parent, theme):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_OpaquePaintEvent)
+        self._background=qss_color(ui_colors(theme)['window_backdrop'])
+
+    def apply_theme(self, theme):
+        background=qss_color(ui_colors(theme)['window_backdrop'])
+        if background!=self._background:
+            self._background=background
+            self.update()
+
+    def paintEvent(self, event):
+        painter=QPainter(self)
+        painter.fillRect(event.rect(), self._background)
+        painter.end()
+
+
 class _SettingsCard(RoundedSurfaceFrame):
     """Settings section surface without a fractional-DPR QSS outline."""
     def __init__(self,parent=None):
@@ -1515,6 +1591,12 @@ class _SettingsRailContainer(RoundedSurfaceFrame):
 
     def surface_style(self):
         c=ui_colors('dark' if self.dark else 'light');return c['rail'],None,RADIUS_PANEL_PX
+
+
+class _MeasuredSettingsItem(QWidgetItem):
+    """Use the measured section height when the scroll document lays out its cards."""
+    def hasHeightForWidth(self):
+        return False
 
 
 class _MeasuredSettingsFrame(_SettingsCard):
@@ -1611,7 +1693,8 @@ class SettingsDialog(QDialog):
     mini_requested = Signal()
 
     def __init__(self, store: SettingsStore, parent=None):
-        super().__init__(parent, Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        from window_chrome import utility_window_flags
+        super().__init__(parent,utility_window_flags(Qt.WindowType.Dialog|Qt.WindowType.FramelessWindowHint))
         self.store = store
         self.shortcut_validator = None
         self.license_dialog = None
@@ -1625,7 +1708,7 @@ class SettingsDialog(QDialog):
         self.setObjectName("flickdockSettings")
         self.setWindowTitle("FlickDock 设置")
         font = reference_font()
-        font.setPointSize(11)
+        font.setPointSize(10)
         self.setFont(font)
         self.setModal(False)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -1709,8 +1792,9 @@ class SettingsDialog(QDialog):
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setObjectName("settingsScroll")
+        scroll.viewport().setObjectName("settingsViewport")
         self.scroll = scroll
-        body = QWidget(scroll)
+        body = _SettingsScrollBody(scroll, store.theme)
         body.setObjectName("settingsBody")
         self.body = body
         body_layout = QVBoxLayout(body)
@@ -1720,6 +1804,7 @@ class SettingsDialog(QDialog):
         body_layout.setContentsMargins(4, 2, 4, 8)
         body_layout.setSpacing(14)
         scroll.setWidget(body)
+        body.setAutoFillBackground(False)
         root.addWidget(scroll, 1)
 
         appearance = self._card()
@@ -1759,6 +1844,9 @@ class SettingsDialog(QDialog):
         self.clipboard_success_checkbox=SettingsToggleSwitch('剪贴板复制提示',cloud)
         self.clipboard_success_checkbox.setToolTip('关闭后，同步成功和失败都不弹出复制提示。')
         self.clipboard_success_checkbox.toggled.connect(self._clipboard_success_changed)
+        self.clipboard_history_checkbox=SettingsToggleSwitch('剪贴板历史（仅本机）',cloud)
+        self.clipboard_history_checkbox.setAccessibleName('剪贴板历史（仅本机）')
+        self.clipboard_history_checkbox.toggled.connect(self._clipboard_history_changed)
         self.video_prompt_checkbox=SettingsToggleSwitch('复制视频链接时提示解析',cloud)
         self.video_prompt_checkbox.toggled.connect(self._video_prompt_changed)
         self.sync_upload_checkbox.setAccessibleName("上传本机搁架到云端")
@@ -1883,7 +1971,9 @@ class SettingsDialog(QDialog):
 
     @staticmethod
     def _show_layout(layout):
-        for index in range(layout.count()):
+        indices=(layout.currentIndex(),) if isinstance(layout,QStackedLayout) else range(layout.count())
+        for index in indices:
+            if index<0:continue
             item=layout.itemAt(index)
             if item.widget():
                 item.widget().show()
@@ -1975,6 +2065,8 @@ class SettingsDialog(QDialog):
         self.account_slot_layout.setContentsMargins(0,0,0,0);self.account_slot_layout.setSpacing(0)
         self.account_placeholder=self._card();placeholder=QVBoxLayout(self.account_placeholder)
         placeholder.setContentsMargins(16,16,16,16);placeholder.addWidget(QLabel('账号与同步',self.account_placeholder))
+        self.account_slot.setToolTip('登录后可以查看同账号设备、管理登录状态并使用云同步。')
+        self.account_slot.setAccessibleDescription(self.account_slot.toolTip())
         self.account_slot_layout.addWidget(self.account_placeholder)
         self._reference_top=self.account_slot;self._reference_appearance=appearance
         self.body_layout.addWidget(self.account_slot);self.body_layout.addWidget(appearance)
@@ -2038,6 +2130,8 @@ class SettingsDialog(QDialog):
         self.display_trigger_editor=DisplayTriggerEditor(self.store,dock)
         self.display_trigger_editor.profiles_changed.connect(self._emit_preview)
         self.display_trigger_editor.geometry_changed.connect(self._schedule_settings_fit)
+        self.trigger_visible_checkbox.toggled.connect(self._update_trigger_demo)
+        self.trigger_view_combo.currentIndexChanged.connect(self._update_trigger_demo)
         dl.addWidget(self.display_trigger_editor)
         from magnetic_editor import MagneticEditor
         self.magnetic_editor=MagneticEditor(self.store,dock)
@@ -2093,9 +2187,27 @@ class SettingsDialog(QDialog):
         ch=QLabel('云同步与存储',cloud);ch.setObjectName('settingsSection');cl.addWidget(ch)
         for idx,(control,label) in enumerate(((self.sync_upload_checkbox,'上传本机搁架到云端'),(self.sync_receive_checkbox,'接收云端与其他设备内容'),
                               (self.clipboard_sync_checkbox,'剪贴板同步（小于 20 MB）'),
-                              (self.clipboard_success_checkbox,'剪贴板复制提示'))):
+                              (self.clipboard_success_checkbox,'剪贴板复制提示'),
+                              (self.clipboard_history_checkbox,'剪贴板历史（仅本机）'))):
             if idx>0:cl.addWidget(_SettingsDivider(cloud))
             cl.addWidget(self._reference_toggle(control,label,cloud))
+        cl.addWidget(_SettingsDivider(cloud))
+        history_label=QLabel('历史存储位置',cloud)
+        cl.addWidget(history_label)
+        history_row=QHBoxLayout();history_row.setSpacing(8)
+        self.history_folder_edit=SettingsLineEdit(cloud)
+        self.history_folder_edit.setObjectName('settingsHistoryPath')
+        self.history_folder_edit.setAccessibleName('剪贴板历史存储位置')
+        self.history_folder_edit.setReadOnly(True)
+        self.history_folder_edit.setFixedHeight(28)
+        history_label.setBuddy(self.history_folder_edit)
+        history_row.addWidget(self.history_folder_edit,1)
+        self.history_browse=_SettingsButton('更改位置',cloud)
+        self.history_browse.setObjectName('settingsBrowse');self.history_browse.setAutoDefault(False)
+        self.history_browse.setAccessibleName('更改剪贴板历史存储位置')
+        self.history_browse.setToolTip('现有记录和附件会随存储位置一起移动。')
+        self.history_browse.clicked.connect(self.choose_history_directory)
+        history_row.addWidget(self.history_browse);cl.addLayout(history_row)
         sl=storage.layout();self._empty_layout(sl);sl.setContentsMargins(16,16,16,16);sl.setSpacing(12)
         storage_title=QLabel('文件与保存',storage);storage_title.setObjectName('settingsSection');sl.addWidget(storage_title)
         sl.addWidget(self._reference_segment(self.capture_mode_combo,('快捷方式','复制到保存位置')))
@@ -2131,10 +2243,45 @@ class SettingsDialog(QDialog):
         self.reference_about_button.clicked.connect(self.show_licenses);about_row.addWidget(self.reference_about_button);about_row.addStretch()
         about.layout().addLayout(about_row)
         self.setting_categories=(('常规',(shortcuts,)),('账号与设备',(self.account_slot,)),('外观与交互',(appearance,dock)),('同步与剪贴板',(cloud,)),('文件与保存',(storage,)),('视频解析',(video,)),('翻译',(translation,)),('更新',(updates,)),('关于与许可',(about,)))
+        for section,description in (
+            (shortcuts,'点击快捷键输入框，再按下你想使用的组合键。'),
+            (appearance,'主题外观和主题色会立即预览。默认总览布局用于打开内容总览时。'),
+            (dock,'打开边缘入口需要触发区域已启用；文件磁吸只在拖动文件时响应。'),
+            (cloud,'上传和接收可分别关闭；剪贴板历史仅保存在本机。'),
+            (storage,'快捷方式引用原文件；复制模式会保留一份独立副本，再移动原文件也不影响副本。'),
+            (translation,'复制文字后可以从提示中翻译。输入时自动翻译可在翻译器中开启。'),
+            (updates,'自动更新会等待传输结束；诊断包可用于排查启动、更新和传输问题。'),
+            (about,'查看 FlickDock 版本、作者信息和随程序分发的第三方许可。'),
+        ):
+            note=QLabel(description,section);note.setObjectName('settingsDetail');note.setWordWrap(True)
+            section.layout().insertWidget(1,note)
+        for control,description in (
+            (self.startup_checkbox,'登录操作系统后自动启动 FlickDock。'),
+            (self.trigger_visible_checkbox,'统一开启或停用各显示器的边缘触发。'),
+            (self.keep_empty_handle_checkbox,'搁架没有内容时，也在已启用的边缘保留入口。'),
+            (self.trigger_view_combo,'选择触发边缘入口时显示小搁架或内容总览。'),
+            (self.shake_sensitivity_slider,'向右调高后，小幅摇动也更容易触发。'),
+            (self.shake_sensitivity_spin,'向右调高后，小幅摇动也更容易触发。'),
+            (self.sync_upload_checkbox,'将本机搁架内容上传到已登录的账号。'),
+            (self.sync_receive_checkbox,'接收同账号在其他设备上写入云端的内容。'),
+            (self.clipboard_sync_checkbox,'在同账号设备间同步受支持的剪贴板内容。'),
+            (self.clipboard_success_checkbox,'复制到剪贴板时显示成功提示。'),
+            (self.folder_edit,'选择「复制到保存位置」时，搁架文件会保存到此目录。'),
+            (self.update_body_button,'立即查看是否有可用的新版本。'),
+            (self.export_diagnostics_button,'导出本机日志和诊断信息，用于排查问题。'),
+            (self.clipboard_history_checkbox,'把剪贴板记录保存在本机，供日后查找。'),
+            (self.video_prompt_checkbox,'复制受支持的视频链接时给出解析入口。'),
+            (self.translation_switch,'复制文字时显示翻译提示。'),
+            (self.translation_language,'为复制翻译提示选择默认的译文语言。'),
+        ):
+            control.setToolTip(description);control.setAccessibleDescription(description)
         for label,sections in self.setting_categories:
             self.category_list.addItem(label)
             for section in sections:
-                self.body_layout.removeWidget(section);self.body_layout.addWidget(section)
+                self.body_layout.removeWidget(section)
+                if section.parentWidget() is not self.body:
+                    section.setParent(self.body)
+                self.body_layout.addItem(_MeasuredSettingsItem(section))
         self.body_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.body_layout.setSizeConstraints(QLayout.SizeConstraint.SetMinimumSize,QLayout.SizeConstraint.SetNoConstraint)
         self._body_fit_timer=QTimer(self);self._body_fit_timer.setSingleShot(True)
@@ -2145,6 +2292,7 @@ class SettingsDialog(QDialog):
         root.addWidget(self.error_label)
         root.addWidget(self.update_error_label)
         self._show_layout(root);self._show_layout(self.body_layout)
+        self._update_trigger_demo()
         self.display_trigger_editor.load_values()
         self.update_activity.setVisible(self.update_activity.active)
         self.update_notes_area.hide()
@@ -2153,6 +2301,10 @@ class SettingsDialog(QDialog):
         self.category_list.currentRowChanged.connect(self._select_category)
         self.category_list.itemClicked.connect(lambda item:self._select_category(self.category_list.row(item)))
         self.category_list.setCurrentRow(0)
+
+    def _update_trigger_demo(self,*_):
+        self.display_trigger_editor.set_demo_options(
+            self.trigger_visible_checkbox.isChecked(),self.trigger_view_combo.currentData())
 
     def _select_category(self,index):
         self._anchor_navigation.go(index)
@@ -2167,9 +2319,9 @@ class SettingsDialog(QDialog):
             self.translation_switch.setChecked(self.store.translation_enabled)
             self.translation_language.setCurrentIndex(self.translation_language.findData(self.store.translation_target))
 
-    def select_category(self,label):
+    def select_category(self,label,*,animate=True):
         index=next(index for index,(title,_) in enumerate(self.setting_categories) if title==label)
-        self._select_category(index)
+        self._anchor_navigation.go(index,animate=animate)
 
     @property
     def update_state(self):
@@ -2338,7 +2490,7 @@ class SettingsDialog(QDialog):
             dialog.body_layout.addWidget(label)
         theme=self.theme_combo.currentData();dialog.set_surface_theme(theme)
         ink='#F5F5F7' if theme=='dark' else '#1D1D1F'
-        dialog.setStyleSheet(f'QLabel{{color:{ink};background:transparent;font-size:12px;}}')
+        dialog.setStyleSheet(f'QLabel{{color:{ink};background:transparent;font-size:11px;}}')
         dialog.show();dialog.raise_()
 
     def _adapt_settings_layout(self):
@@ -2630,6 +2782,8 @@ class SettingsDialog(QDialog):
         self.clipboard_sync_checkbox.setChecked(self.store.clipboard_sync_enabled)
         self.video_prompt_checkbox.setChecked(self.store.video_link_prompt)
         self.clipboard_success_checkbox.setChecked(self.store.clipboard_success_notice)
+        self.clipboard_history_checkbox.setChecked(self.store.clipboard_history_enabled)
+        self.history_folder_edit.setText(self.store.clipboard_history_dir)
         writer=getattr(self,'_preference_writer',None)
         theme=self._applied_settings_theme if writer is not None and writer.busy else self.store.theme
         self.theme_combo.setCurrentIndex(1 if theme=="dark" else 0)
@@ -2672,6 +2826,9 @@ class SettingsDialog(QDialog):
     def _clipboard_success_changed(self,checked):
         self._queue_preferences(clipboard_success_notice=checked)
 
+    def _clipboard_history_changed(self,checked):
+        self._queue_preferences(clipboard_history_enabled=checked)
+
     def _clipboard_sync_changed(self,checked):
         self._queue_preferences(clipboard_sync_enabled=checked,clipboard_notice_seen=True)
 
@@ -2711,6 +2868,13 @@ class SettingsDialog(QDialog):
         self._commit_pending_theme()
         self._finish_preview()
         super().hideEvent(event)
+
+    def choose_history_directory(self):
+        chosen=QFileDialog.getExistingDirectory(self,'选择剪贴板历史存储位置',self.store.clipboard_history_dir)
+        if not chosen or Path(chosen)==Path(self.store.clipboard_history_dir):return
+        self.history_browse.setEnabled(False)
+        self.history_browse.setText('正在迁移…')
+        self._queue_preferences(clipboard_history_dir=chosen)
 
     def choose_directory(self):
         chosen = QFileDialog.getExistingDirectory(self, "选择内容保存位置", self.folder_edit.text() or str(self.store.capture_dir))
@@ -2784,10 +2948,14 @@ class SettingsDialog(QDialog):
             self.error_label.setText(str(error));self.error_label.show()
 
     def _preferences_completed(self,keys,error):
+        if 'clipboard_history_dir' in keys:
+            self.history_folder_edit.setText(self.store.clipboard_history_dir)
+            self.history_browse.setText('更改位置');self.history_browse.setEnabled(True)
         if error:
             if not self._preference_writer.busy:
                 controls={'autostart':self.startup_checkbox,'keep_empty_handle':self.keep_empty_handle_checkbox,
                     'clipboard_sync_enabled':self.clipboard_sync_checkbox,'clipboard_success_notice':self.clipboard_success_checkbox,
+                    'clipboard_history_enabled':self.clipboard_history_checkbox,
                     'automatic_updates':self.automatic_updates_checkbox}
                 for key in keys:
                     if key in controls:
@@ -2801,7 +2969,7 @@ class SettingsDialog(QDialog):
                 try:self.theme_combo.setCurrentIndex(1 if self.store.theme=='dark' else 0)
                 finally:self._loading_values=False
             self._sync_direction_controls();self._refresh_translation_preferences()
-            if set(keys)-{'magnetic_edges'} and self._pending_theme is None:self.apply_theme(self.store.theme)
+            if set(keys)-{'magnetic_edges','translation_rules'} and self._pending_theme is None:self.apply_theme(self.store.theme)
 
     def save(self):
         """Compatibility entry point: apply edited values without closing."""
@@ -2843,13 +3011,12 @@ class SettingsDialog(QDialog):
         if hasattr(self,'scroll'):
             from settings_navigation import _stop_bounce
             _stop_bounce(self.scroll)
-            edge=getattr(self.scroll,'_flickdock_edge_fade',None)
-            if edge is not None:edge.sync()
         dark = theme == "dark"
         self.category_list.set_selection_theme(theme)
         if hasattr(self,'category_rail'):self.category_rail.dark=dark;self.category_rail.update()
         self.surface.dark = dark
         self.surface.update()
+        self.body.apply_theme(theme)
         if hasattr(self,'display_trigger_editor'):self.display_trigger_editor.apply_theme(theme)
         if hasattr(self,'magnetic_editor'):self.magnetic_editor.apply_theme(theme)
         for button in getattr(self,'accent_presets',{}).values():button.dark=dark;button.update()
@@ -2861,7 +3028,8 @@ class SettingsDialog(QDialog):
             combo.dark = dark
             combo.update()
         for editor in (self.shelf_shortcut_edit,self.overview_shortcut_edit):editor.dark=dark;editor.update()
-        self.folder_edit.dark=dark;self.folder_edit.update()
+        for editor in (self.folder_edit,self.history_folder_edit):
+            editor.dark=dark;editor.update()
         if hasattr(self,'translation_language'):
             self.translation_language.dark = dark
             self.translation_language.update()
@@ -2886,7 +3054,8 @@ class SettingsDialog(QDialog):
         style=f"""
             QDialog#flickdockSettings {{background:transparent;color:{ink};}}
             QFrame#settingsSurface {{background:transparent;border:0;}}
-            QScrollArea#settingsScroll, QWidget#settingsBody {{background:transparent;border:0;}}
+            QScrollArea#settingsScroll {{background:transparent;border:0;}}
+            QWidget#settingsViewport {{background:{tokens['window_backdrop']};border:0;}}
             QScrollArea#settingsScroll QScrollBar:vertical {{width:6px;background:transparent;border:0;}}
             QScrollArea#settingsScroll QScrollBar::handle:vertical {{background:transparent;min-height:28px;}}
             QScrollArea#settingsScroll QScrollBar::add-line:vertical, QScrollArea#settingsScroll QScrollBar::sub-line:vertical {{height:0;}}
@@ -3017,9 +3186,9 @@ class SettingsDialog(QDialog):
             QDialog#flickdockSettings QSpinBox[settingsRoundedField="true"]:focus,
             QDialog#flickdockSettings QKeySequenceEdit:focus {{border:0;}}
         '''
-        style+=f"QDialog#flickdockSettings QLineEdit#settingsCapturePath{{font-family:{font_css_stack(technical=True)};}}"
+        style+=f"QDialog#flickdockSettings QLineEdit#settingsCapturePath,QDialog#flickdockSettings QLineEdit#settingsHistoryPath{{font-family:{font_css_stack(technical=True)};}}"
         from native_ui_common import readable_qss,apply_widget_theme_style
-        style=readable_qss(style)
+        style=readable_qss(style,compact=True)
         apply_widget_theme_style(self,style)
         for card in self.findChildren(_SettingsCard):card.dark=dark;card.update()
         if self.license_dialog is not None:

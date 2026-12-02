@@ -10,6 +10,13 @@ from difflib import SequenceMatcher
 import re
 
 
+_ABBREVIATIONS = frozenset(('mr', 'mrs', 'ms', 'dr', 'prof', 'e.g', 'i.e', 'vs'))
+_PERIOD_WORD = re.compile(r'[A-Za-z.]+$')
+# One extra letter distinguishes a suffix from a complete abbreviation. "$"
+# can also match before a trailing newline, which needs one more character.
+_PERIOD_CONTEXT = max(map(len, _ABBREVIATIONS)) + 2
+
+
 def utf16_position(text,position):return len(text[:position].encode('utf-16-le'))//2
 def python_position(text,position):return len(text.encode('utf-16-le')[:max(0,position)*2].decode('utf-16-le','ignore'))
 
@@ -41,9 +48,10 @@ def split_units(text):
     boundaries=[]
     for match in re.finditer(r'[。！？!?；;]+[”’"\')\]]*|\.(?=\s|$)|\n+',text):
         if match.group()=='.':
-            prefix=text[:match.start()]
-            word=re.search(r'([A-Za-z.]+)$',prefix)
-            if word and (word.group().lower() in ('mr','mrs','ms','dr','prof','e.g','i.e','vs') or len(word.group())==1):continue
+            end = match.start()
+            word = _PERIOD_WORD.search(text, max(0, end - _PERIOD_CONTEXT), end)
+            if word and (word.end() - word.start() == 1 or word.group().lower() in _ABBREVIATIONS):
+                continue
         boundaries.append(match.end())
     if not boundaries or boundaries[-1]!=len(text):boundaries.append(len(text))
     result=[];start=0
@@ -66,8 +74,13 @@ class TranslationDocument:
     def plan(self,text,options):
         units=split_units(text)
         old=self.units if self.options==options else []
-        for block in SequenceMatcher(None,[u.text for u in old],[u.text for u in units],autojunk=False).get_matching_blocks():
-            for offset in range(block.size):units[block.b+offset].translation=old[block.a+offset].translation
+        # When the cache reproduces every old occurrence, an alignment cannot
+        # change the result. Repeated short sentences make that alignment quadratic.
+        if any(unit.translation != self.cache.get((options, unit.text)) for unit in old):
+            matches = SequenceMatcher(None, [u.text for u in old], [u.text for u in units], autojunk=False)
+            for block in matches.get_matching_blocks():
+                for offset in range(block.size):
+                    units[block.b + offset].translation = old[block.a + offset].translation
         for unit in units:
             if unit.translation is None:
                 value=self.cache.get((options,unit.text))

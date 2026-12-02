@@ -35,13 +35,22 @@ def intake_bytes(paths, texts, cancel):
         if not path.is_dir():
             total += path.stat().st_size
             continue
-        def failed(error): raise error
-        for folder, dirs, files in os.walk(path, followlinks=False, onerror=failed):
-            dirs[:] = [name for name in dirs if not Path(folder,name).is_symlink() and not Path(folder,name).is_junction()]
-            for name in files:
-                if cancel.is_set(): raise InterruptedError()
-                child = Path(folder,name)
-                if not child.is_symlink() and not child.is_junction(): total += child.stat().st_size
+        pending = [path]
+        while pending:
+            if cancel.is_set(): raise InterruptedError()
+            folder = pending.pop()
+            # A queued subdirectory can become a link before its turn.
+            if folder != path and (os.path.islink(folder) or os.path.isjunction(folder)):
+                continue
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if cancel.is_set(): raise InterruptedError()
+                    if entry.is_symlink() or entry.is_junction():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    else:
+                        total += entry.stat().st_size
     return total
 
 

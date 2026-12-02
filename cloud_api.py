@@ -12,19 +12,23 @@ from collections import deque
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QObject, QTimer, QUrl, Qt, Signal, QFile, QIODevice
+from PySide6.QtCore import QObject, QThreadPool, QTimer, QUrl, Qt, Signal, QFile, QIODevice
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkReply,QNetworkProxy
 from network_environment import proxy_routes
 from app_version import APP_VERSION
 from cloud_config import CLOUD_ORIGINS
 from download_writer import DownloadWriter
 from transfer_priority import bulk_delay
+from sync_files import DiskWork
 
 UPLOAD_READ_BYTES=64*1024
 UPLOAD_PREFETCH_BYTES=1024*1024
 PRIORITY_POLL_MS=25
 DOWNLOAD_DRAIN_BYTES=256*1024
 DISK_BACKPRESSURE_RETRY_MS=5
+TRANSLATION_PATHS=frozenset(('/v1/translation','/v1/align'))
+TRANSLATION_PROXY_WAIT_MS=2500
+TRANSLATION_PROXY_CACHE_SECONDS=15.
 
 
 class CloudError(Exception):
@@ -157,6 +161,10 @@ class CloudApi(QObject):
         self.token = ''
         self._requests = {}
         self._deferred = {}
+        self._translation_waiters={}
+        self._translation_lookup=None
+        self._translation_routes=None
+        self._translation_networks={}
         self._fallback_aliases={}
         self._handoffs={}
         self._closed = False
@@ -176,15 +184,64 @@ class CloudApi(QObject):
             raise CloudError('同步请求无效。')
         return QUrl(self.origin + path)
 
+    def _request_translation_routes(self,callback,resume):
+        key=uuid4().hex
+        cached=self._translation_routes
+        if cached is not None and cached[0]==self.origin and time.monotonic()<cached[1]:
+            resume(cached[2],key)
+            return key
+        timer=QTimer(self,singleShot=True,interval=TRANSLATION_PROXY_WAIT_MS)
+        self._translation_waiters[key]=(timer,callback,resume)
+        timer.timeout.connect(lambda:self._fail_translation_route(
+            key,CloudError('系统代理响应超时，请稍后重试。',code='NETWORK_UNREACHABLE')))
+        timer.start()
+        if self._translation_lookup is None:
+            origin=self.origin
+            job=DiskWork(lambda cancel:None if cancel.is_set() else tuple(proxy_routes(origin)))
+            self._translation_lookup=(origin,job)
+            job.signals.done.connect(self._translation_routes_ready,Qt.QueuedConnection)
+            QThreadPool.globalInstance().start(job)
+        return key
+
+    def _fail_translation_route(self,key,error):
+        timer,callback,_=self._translation_waiters.pop(key)
+        timer.stop();timer.deleteLater()
+        if not self._closed:callback(None,error)
+
+    def _translation_routes_ready(self,routes,error):
+        origin,_=self._translation_lookup
+        self._translation_lookup=None
+        if self._closed:return
+        if error is not None or not routes or origin!=self.origin:
+            for key in tuple(self._translation_waiters):
+                if key in self._translation_waiters:self._fail_translation_route(
+                    key,CloudError('无法确定系统代理，请稍后重试。',code='NETWORK_UNREACHABLE'))
+            return
+        self._translation_routes=(origin,time.monotonic()+TRANSLATION_PROXY_CACHE_SECONDS,routes)
+        for key in tuple(self._translation_waiters):
+            if pending:=self._translation_waiters.pop(key,None):
+                timer,_,resume=pending
+                timer.stop();timer.deleteLater()
+                resume(routes,key)
+
     def request(self, method, path, callback, *, data=None, raw=None, source=None, source_offset=0, source_size=None, headers=None,
                 authenticated=True, destination=None, expected=None, timeout_ms=45000,
-                progress=None, receive_progress=None,priority='normal',_fallback_used=False,_deadline=None,_direct_route=None):
+                progress=None, receive_progress=None,priority='normal',_fallback_used=False,_deadline=None,_direct_route=None,
+                _resolved_routes=None,_key=None):
         """callback(result,error); optional progress callbacks report network bytes.
 
         Upload progress counts bytes handed to the network, not committed R2
         content. Only the successful protocol response confirms acceptance.
         """
-        key = uuid4().hex
+        if self._owns_network and path in TRANSLATION_PATHS and _resolved_routes is None and not self._closed:
+            deadline=_deadline or (time.monotonic()+timeout_ms/1000)
+            return self._request_translation_routes(callback,lambda routes,key:self.request(
+                method,path,callback,data=data,raw=raw,source=source,source_offset=source_offset,source_size=source_size,
+                headers=headers,authenticated=authenticated,destination=destination,expected=expected,timeout_ms=timeout_ms,
+                progress=progress,receive_progress=receive_progress,priority=priority,
+                _fallback_used=_fallback_used,_deadline=deadline,_direct_route=_direct_route,
+                _resolved_routes=routes,_key=key))
+        key = _key or uuid4().hex
         source_file = None
         try:
             if self._closed: raise CloudError('同步服务已关闭。')
@@ -236,7 +293,7 @@ class CloudApi(QObject):
             request.setRawHeader(b'Content-Type', b'application/octet-stream' if raw is not None or source is not None else b'application/json')
             for name, value in (headers or {}).items(): request.setRawHeader(name.encode('ascii'), str(value).encode('ascii'))
             network=self.priority_network if priority=='high' else self.network
-            routes=tuple(proxy_routes(self.origin)) if self._owns_network else ()
+            routes=_resolved_routes if _resolved_routes is not None else (tuple(proxy_routes(self.origin)) if self._owns_network else ())
             if routes!=self._proxy_profile:self._proxy_profile=routes;self.prefers_direct=False
             proxied=any(route.type()!=QNetworkProxy.NoProxy for route in routes)
             direct=bool(proxied and (self.prefers_direct if _direct_route is None else _direct_route))
@@ -245,6 +302,14 @@ class CloudApi(QObject):
                 if lane not in self._direct_networks:
                     manager=QNetworkAccessManager(self);manager.setProxy(QNetworkProxy(QNetworkProxy.NoProxy));self._direct_networks[lane]=manager
                 network=self._direct_networks[lane]
+            elif _resolved_routes is not None:
+                # A Qt-owned implicit proxy lookup could also block send().
+                # Bind the resolved route on a translation-only manager.
+                lane='high' if priority=='high' else 'normal'
+                if lane not in self._translation_networks:
+                    self._translation_networks[lane]=QNetworkAccessManager(self)
+                network=self._translation_networks[lane]
+                if network.proxy()!=routes[0]:network.setProxy(routes[0])
             reply = network.sendCustomRequest(request, method.encode('ascii'), source_file or payload)
             timer = QTimer(self); timer.setSingleShot(True)
             state = {'reply':reply,'callback':callback,'timer':timer,'body':bytearray(),
@@ -268,7 +333,7 @@ class CloudApi(QObject):
                 state['retry']=lambda remaining,done:self.request(method,path,done,data=data,raw=raw,source=source,
                     source_offset=source_offset,source_size=source_size,headers=dict(headers) if headers else None,
                     authenticated=authenticated,destination=destination,expected=expected,timeout_ms=remaining,
-                    progress=progress,receive_progress=receive_progress,priority=priority,_fallback_used=True,_deadline=deadline,_direct_route=not direct)
+                    progress=progress,receive_progress=receive_progress,priority=priority,_fallback_used=True,_deadline=deadline,_direct_route=not direct,_resolved_routes=_resolved_routes)
             elif len(CLOUD_ORIGINS)>1 and self.origin in CLOUD_ORIGINS and not _fallback_used:
                 state['retry']=lambda remaining,done:self.request(method,path,done,data=data,raw=raw,source=source,
                     source_offset=source_offset,source_size=source_size,headers=dict(headers) if headers else None,
@@ -552,6 +617,9 @@ class CloudApi(QObject):
         if not self._closed: state['callback'](result,error)
 
     def cancel(self, key):
+        if key in self._translation_waiters:
+            self._fail_translation_route(key,CloudError('同步操作已取消。',code='cancelled'))
+            return
         handoff=self._handoffs.pop(key,None)
         if handoff is not None:
             handoff['cancelled']=True
@@ -566,8 +634,9 @@ class CloudApi(QObject):
         self._finish(key, CloudError('同步操作已取消。',code='cancelled'))
 
     def cancel_all(self):
-        for key in (*self._handoffs,*self._fallback_aliases,*self._requests,*self._deferred): self.cancel(key)
+        for key in (*self._handoffs,*self._fallback_aliases,*self._requests,*self._deferred,*self._translation_waiters): self.cancel(key)
 
     def close(self):
         self._closed = True
+        if self._translation_lookup is not None:self._translation_lookup[1].cancel.set()
         self.cancel_all()

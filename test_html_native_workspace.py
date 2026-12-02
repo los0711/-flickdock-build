@@ -119,6 +119,37 @@ class WorkspaceTests(unittest.TestCase):
     def bounds(self,widget,owner):
         return QRect(widget.mapTo(owner,QPoint()),widget.size())
 
+    def test_file_row_elides_titles_only_when_painted_in_the_viewport(self):
+        from reference_widgets import outside_content_view
+
+        popup = self.overview()
+        popup.scroll.setFixedHeight(78)
+        flush()
+        row = next(row for row in popup._item_widgets.values()
+                   if outside_content_view(row.name_label))
+        title = 'Long title ' * 30
+        labels = (row.name_label, row.detail_label)
+        with ExitStack() as stack:
+            elisions = [stack.enter_context(patch.object(label, '_elide', wraps=label._elide))
+                        for label in labels]
+            row.name_label.setText(title)
+            row.detail_label.set_parts('PNG 图像', '2026-11-23 14:00:00')
+            for width in (132, 101, 117):
+                for label in labels:
+                    label.setFixedWidth(width)
+                flush()
+                self.assertTrue(outside_content_view(row.name_label))
+            self.assertEqual([mock.call_count for mock in elisions], [0, 0])
+            self.assertEqual(row.name_label.accessibleName(), title)
+
+            bar = popup.scroll.verticalScrollBar()
+            top = row.mapTo(popup.scroll.viewport(), QPoint()).y()
+            bar.setValue(bar.value() + top)
+            flush()
+            self.assertFalse(outside_content_view(row.name_label))
+            self.assertEqual([mock.call_count for mock in elisions], [1, 1])
+            self.assertTrue(row.name_label.text().endswith('…'))
+
     def test_copy_path_and_feedback_fit_the_icon_button(self):
         from reference_widgets import refresh_tree
         popup=self.overview();popup.select_item(self.paths[0]);flush()
@@ -500,42 +531,39 @@ class WorkspaceTests(unittest.TestCase):
         with patch('ui_transitions.motion_allowed',return_value=True),patch('native_ui_common.reduced_motion',return_value=False):
             popup.change_view_mode('icons');until(lambda:popup._build_cursor==len(popup.visible_refs()))
             flush();transition=popup.item_transitions
-            effect=transition.entry_effect;self.assertTrue(effect.isEnabled());self.assertIsNotNone(transition.entry_started)
+            overlay=transition.shared_overlay
+            self.assertTrue(overlay.isVisible());self.assertIsNotNone(transition.entry_started)
             widgets=list(popup._item_widgets.values());geometry={w:QRect(w.geometry()) for w in widgets}
-            self.assertIs(effect,popup.scroll.viewport().graphicsEffect())
+            self.assertIsNone(popup.scroll.viewport().graphicsEffect())
             self.assertTrue(all(widget.graphicsEffect() is None for widget in widgets))
-            self.assertLess(effect.progress,1.)
             transition.entry_started=time.perf_counter()-.1;transition._tick()
-            self.assertGreater(effect.progress,0.)
+            self.assertTrue(overlay.isVisible())
             self.assertEqual({w:QRect(w.geometry()) for w in widgets},geometry)
             popup.set_category('text');until(lambda:popup._build_cursor==len(popup.visible_refs()))
             flush()
-            self.assertIs(transition.entry_effect,effect)
-            self.assertTrue(effect.isEnabled());self.assertIsNotNone(transition.entry_started)
+            self.assertIs(transition.shared_overlay,overlay)
+            self.assertTrue(overlay.isVisible());self.assertIsNotNone(transition.entry_started)
             # A direct scroll or wheel must immediately settle the whole group.
-            transition._scrolled();self.assertFalse(effect.isEnabled());self.assertIsNone(transition.entry_started)
+            transition._scrolled();self.assertFalse(overlay.isVisible());self.assertIsNone(transition.entry_started)
             transition.finish()
 
     def test_file_entrance_moves_all_painted_items_by_the_same_small_offset(self):
-        from PySide6.QtWidgets import QWidget
-        from item_transitions import _EntryEffect
-        host=QWidget();host.resize(120,120);host.setStyleSheet('background:#000000')
-        surface=QWidget(host);surface.setGeometry(10,10,100,100)
-        squares=[]
-        for y in (10,55):
-            square=QWidget(surface);square.setGeometry(10,y,25,16);square.setStyleSheet('background:#ff0000');square.show();squares.append(square)
-        effect=_EntryEffect(surface);surface.setGraphicsEffect(effect);host.show();flush()
-        try:
-            geometry=[QRect(square.geometry()) for square in squares];positions=[]
-            for progress in (0,.5,1):
-                effect.set_progress(progress);flush();image=host.grab().toImage()
-                red=[y for y in range(120) if image.pixelColor(25,y).red()>60 and image.pixelColor(25,y).green()<10]
-                positions.append((min(red),max(red)))
-                self.assertEqual([square.geometry() for square in squares],geometry)
-            self.assertEqual(positions,[(24,84),(22,82),(20,80)])
-            squares[0].setStyleSheet('background:#00ff00');flush();image=host.grab().toImage()
-            self.assertGreater(image.pixelColor(25,25).green(),200)
-        finally:host.close();host.deleteLater();flush()
+        popup=self.overview();motion=popup.item_transitions
+        widgets=popup._item_widgets;geometry={ref:QRect(w.geometry()) for ref,w in widgets.items()}
+        with patch('ui_transitions.motion_allowed',return_value=True),patch('item_transitions.time') as clock:
+            clock.perf_counter.return_value=0.
+            self.assertTrue(motion.prepare_entrance(enabled=True,mode='category'))
+            motion.enter(widgets)
+            for elapsed in (0.,motion.duration/2,motion.duration):
+                clock.perf_counter.return_value=elapsed
+                frames=list(motion._mode_frames())
+                fraction=motion.fade.valueForProgress(elapsed/motion.duration)
+                self.assertEqual(len(frames),len(widgets))
+                for _,_,opacity,offset in frames:
+                    self.assertAlmostEqual(opacity,.45+.55*fraction)
+                    self.assertAlmostEqual(offset,4*(1-fraction))
+                self.assertEqual({ref:QRect(w.geometry()) for ref,w in widgets.items()},geometry)
+            motion.finish()
 
     def test_thumbnail_cache_is_bounded_and_invalidates_when_content_changes(self):
         from reference_widgets import thumbnail,invalidate_thumbnail
@@ -631,20 +659,25 @@ class WorkspaceTests(unittest.TestCase):
                         self.assertLessEqual(abs(drop.center().y()-area.center().y()),1,(theme,width,step,area,drop))
                     self.assertFalse(popup.preview.isVisible())
 
-    def test_card_columns_stay_stable_when_preview_reappears(self):
+    def test_card_columns_stay_stable_when_returning_from_an_empty_scope(self):
         popup=self.overview();self.shelf.manager.motion=True
         with patch('ui_transitions.motion_allowed',return_value=True):
-            popup.change_view_mode('icons');until(lambda:popup._build_cursor==len(popup.visible_refs()))
-            popup.set_category('uploading');flush();motion=popup.preview_width_motion
-            if motion.active:motion.animation.setCurrentTime(motion.animation.duration());flush()
-            popup.set_category('all');flush()
-            self.assertTrue(motion.active)
-            columns=[]
-            for step in (0,40,80,120,160,200):
-                if motion.active:motion.animation.setCurrentTime(step)
-                flush();columns.append(popup._grid_columns)
-            self.assertEqual(len(set(columns)),1,columns)
-            self.assertEqual(columns[-1],popup._grid_column_count())
+            popup.view_grid.click();until(lambda:popup._build_cursor==len(popup.visible_refs()))
+            columns=popup._grid_columns
+            refs=popup.visible_refs()
+            preview=QRect(popup.preview.geometry())
+            self.assertGreater(columns,1)
+            popup.scope_buttons['uploading'].click();flush()
+            self.assertTrue(popup.empty_state.isVisible())
+            self.assertTrue(popup.preview.empty_preview.isVisible())
+            self.assertEqual(popup.preview.geometry(),preview)
+            popup.scope_buttons['all'].click()
+            for delay in (0,40,40,40,40,40):
+                QTest.qWait(delay);flush()
+                self.assertEqual(popup._grid_columns,columns)
+                self.assertEqual(popup.preview.geometry(),preview)
+            self.assertEqual(popup._grid_column_count(),columns)
+            self.assertEqual(popup.visible_refs(),refs)
 
     def test_selected_grid_card_and_checkbox_remain_legible_in_both_themes(self):
         popup=self.overview();popup.change_view_mode('icons');popup.resume_content()
@@ -742,6 +775,27 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(copied,[])
             popup.select_item(self.paths[2]);popup.preview.copy_button.click();flush()
         self.assertEqual(copied,[(popup.preview.current_path,)])
+
+    def test_file_press_rebounds_without_replacing_the_widget(self):
+        self.manager.motion=True
+        popup=self.overview()
+        ref=self.paths[0]
+        with patch('ui_transitions.motion_allowed',return_value=True), \
+             patch('native_ui_common.reduced_motion',return_value=False):
+            for mode in ('list','icons'):
+                with self.subTest(mode=mode):
+                    popup.change_view_mode(mode);popup.resume_content()
+                    until(lambda:ref in popup._item_widgets and not popup.item_transitions._shared_motion())
+                    item=popup._item_widgets[ref]
+                    geometry=QRect(item.geometry())
+                    QTest.mousePress(item,Qt.LeftButton,pos=item.rect().center())
+                    self.assertGreater(item.motion.values['down'],0.)
+                    self.assertIn(ref,popup.selected)
+                    QTest.mouseRelease(item,Qt.LeftButton,pos=item.rect().center())
+                    until(lambda:item.motion.values['down']==0.)
+                    self.assertIs(item,popup._item_widgets[ref])
+                    self.assertEqual(geometry,item.geometry())
+                    popup.select_item(ref,toggle=True)
 
     def test_repeated_file_clicks_only_toggle_selection_and_preview_button_opens(self):
         popup=self.overview();ref=self.paths[0]

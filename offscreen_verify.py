@@ -180,6 +180,24 @@ def run_overview(argv,load_font):
             while str(archive) in shelf.files['permanent'] and time.monotonic()<deadline:
                 app.processEvents();time.sleep(.01)
             assert str(archive) not in shelf.files['permanent'] and archive.is_file()
+            if app.platformName()=='offscreen':
+                from app_settings import SettingsDialog
+                form=SettingsDialog(settings)
+                try:
+                    form.show()
+                    for _ in range(5):app.processEvents()
+                    verified=[]
+                    for category,sections in form.setting_categories:
+                        form.select_category(category)
+                        motion=form._anchor_navigation.motion
+                        if motion.state()==motion.Running:motion.setCurrentTime(motion.duration())
+                        for _ in range(3):app.processEvents()
+                        assert sections[0].parentWidget() is form.body,category
+                        assert not sections[0].visibleRegion().isEmpty(),category
+                        verified.append(category)
+                    report['settings_pages']=verified
+                finally:
+                    form.hide();form.deleteLater();app.processEvents()
             report.update(ok=True,copy_path=True,send_queue=True,send_menu_stays_open=True,
                           remove_preserves_original=True,delete_cancel=True)
             shelf.resolver.close();shelf.image_cache.close();shelf.image_cache._pool.waitForDone(5000)

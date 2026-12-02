@@ -24,13 +24,52 @@ class SourceCacheTests(unittest.TestCase):
     def paint(self):
         self.shelf.update();QCoreApplication.sendPostedEvents(None,QEvent.UpdateRequest);workspace.APP.processEvents()
 
+    def present(self,sx,sy,dx=0.):
+        # Presentation also switches the settled overview back to its
+        # compositor. Calling the disabled effect directly bypasses that step.
+        self.shelf.presentation.jump(dict(sx=sx,sy=sy,dx=dx,dy=0.,alpha=1.))
+        self.paint()
+
+    def test_resting_overview_repaints_without_a_full_source_pixmap(self):
+        from PySide6.QtCore import QPointF
+        effect=self.shelf.surface_effect
+        self.shelf.presentation.jump({'sx':1,'sy':1,'dx':0,'dy':0,'alpha':1})
+        self.shelf.geometry_morph.complete()
+        workspace.flush()
+        self.preview.show_path(self.fixture.paths[1])
+        with patch.object(effect,'sourcePixmap',wraps=effect.sourcePixmap) as source:
+            self.preview.name.setText('Changed only the selected file label')
+            self.paint()
+            source.assert_not_called()
+        self.assertTrue(effect._source_cache.isNull())
+        image=self.shelf.grab().toImage()
+        ratio=image.devicePixelRatio()
+        right=self.shelf.card.geometry().topRight()
+        point=QPointF(right)
+        self.assertLess(image.pixelColor(round(point.x()*ratio),round(point.y()*ratio)).alpha(),120)
+
+    def test_first_overview_constructs_rows_at_the_final_width(self):
+        from overview_ui import ContentsPopup
+        self.shelf.popup.deleteLater()
+        self.shelf.popup=None
+        self.shelf.hide_immediately()
+        widths=[];original=ContentsPopup._rebuild_files
+        def rebuild(view,refs,animate):
+            widths.append(view.width())
+            return original(view,refs,animate)
+        with patch.object(ContentsPopup,'_rebuild_files',rebuild):
+            target=self.shelf._expansion_rect(self.shelf.visual_geometry())
+            self.shelf._show_contents('permanent',target,animate=False)
+        self.assertTrue(widths)
+        self.assertEqual(set(widths),{target.width()-28})
+
     def test_transform_frames_reuse_content_and_real_text_changes_invalidate_it(self):
         effect=self.shelf.surface_effect
         effect._cache_while=lambda:True
-        effect.set_motion(sx=.98,sy=.97);self.paint()
+        self.present(.98,.97)
         baseline=self.counter.paints
         for index in range(20):
-            effect.set_motion(sx=.96+.002*index,sy=.95+.002*index,dx=index/2);self.paint()
+            self.present(.96+.002*index,.95+.002*index,index/2)
         self.assertEqual(self.counter.paints,baseline,'A pure transform repainted the overview subtree')
         old=effect._source_cache.cacheKey()
         self.preview.show_path(self.fixture.paths[1])
@@ -42,11 +81,13 @@ class SourceCacheTests(unittest.TestCase):
         workspace.until(lambda:self.counter.paints>before)
 
     def test_geometry_and_hide_reopen_do_not_restore_stale_preview_pixels(self):
-        effect=self.shelf.surface_effect;effect.set_motion(sx=.98,sy=.98);self.paint()
+        effect=self.shelf.surface_effect;self.present(.98,.98)
         previous=effect._source_cache.size()
+        self.assertFalse(previous.isEmpty())
         self.shelf.collapse_contents();self.shelf.geometry_morph.complete();self.paint()
         self.assertNotEqual(effect._source_cache.size(),previous)
         self.shelf.hide();self.shelf.show();self.shelf.show_contents();self.shelf.geometry_morph.complete();self.paint()
+        self.present(.98,.98)
         self.assertEqual(effect._source_cache.deviceIndependentSize().toSize(),self.shelf.card.size())
 
     def test_blocked_native_transaction_still_captures_real_descendant_pixels(self):

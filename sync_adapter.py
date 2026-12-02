@@ -31,8 +31,9 @@ class ShelfAdapter:
         from shelf_content import ensure_observed_times
         ensure_observed_times(metadata,refs)
         if old==refs and shelf.content.texts==texts and shelf.content.metadata==metadata:return
+        retained = set(refs)
         for ref in old:
-            if ref not in refs: shelf.resolver.cancel(ref)
+            if ref not in retained: shelf.resolver.cancel(ref)
         # In-flight file copies/archives must not deliver another account's
         # contents after a profile switch. This does not touch original files.
         if old != refs:
@@ -42,7 +43,7 @@ class ShelfAdapter:
             # The reservation and verified local path describe the same cloud
             # item. Preserve selection across that identity-to-path handoff.
             targets={data.get('_cloud_item_id'):ref for ref,data in metadata.items()
-                     if data.get('_cloud_item_id') and ref in refs}
+                     if data.get('_cloud_item_id') and ref in retained}
             remap={ref:targets.get(ref.removeprefix('flickdock:transfer:') if shelf.content.is_pending(ref)
                     else shelf.content.metadata.get(ref,{}).get('_cloud_item_id'),ref)
                    for ref in shelf.display_refs()}
@@ -51,14 +52,14 @@ class ShelfAdapter:
             mapped=remap.get(current,current)
             shelf.popup.selected={remap.get(ref,ref) for ref in shelf.popup.selected}
             shelf.popup.primary_selection=remap.get(shelf.popup.primary_selection,shelf.popup.primary_selection)
-            valid=set(refs)|set(shelf.content.pending)
+            valid=retained.union(shelf.content.pending)
             if current not in valid or mapped!=current or shelf.content.texts.get(current) != texts.get(current):
                 shelf.popup.preview.clear_preview()
             shelf.popup.selected.intersection_update(valid)
             if shelf.popup.primary_selection not in valid: shelf.popup.primary_selection = None
         # Preserve unrelated decoded thumbnails across metadata/status changes.
-        for ref in set(old)|set(refs):
-            if (ref not in refs or shelf.content.metadata.get(ref,{}).get('preview_image')!=metadata.get(ref,{}).get('preview_image')
+        for ref in retained.union(old):
+            if (ref not in retained or shelf.content.metadata.get(ref,{}).get('preview_image')!=metadata.get(ref,{}).get('preview_image')
                     or shelf.content.texts.get(ref)!=texts.get(ref)):
                 shelf.image_cache.forget(ref);shelf.preview_cache.pop(ref,None)
         shelf.content.texts = texts

@@ -4,13 +4,19 @@ import re
 import weakref
 from PySide6.QtCore import QEvent,QObject,QPoint,QTimer,Qt
 from PySide6.QtGui import QColor,QPainter,QPalette
-from PySide6.QtWidgets import QAbstractButton,QApplication,QMessageBox,QToolButton,QWidget
+from PySide6.QtWidgets import QAbstractButton,QApplication,QLabel,QMessageBox,QToolButton,QWidget
 from shiboken6 import isValid
 
 _theme = 'light'
 TOOLTIP_DELAY_MS = 500
 TOOLTIP_GAP_PX = 6
 TOOLTIP_RADIUS_PX = 8
+_BUTTON_ENTER = (QEvent.Enter, QEvent.HoverEnter)
+_BUTTON_DISMISS = (QEvent.Leave, QEvent.Hide, QEvent.MouseButtonPress, QEvent.WindowDeactivate)
+_OWNER_DISMISS = (QEvent.Hide, QEvent.WindowDeactivate)
+_NATIVE_SHOW = (QEvent.Polish, QEvent.Show)
+_NATIVE_TOOLTIP_EVENTS = (*_NATIVE_SHOW, QEvent.Resize)
+_THEME_EVENTS = frozenset((*_BUTTON_ENTER, *_BUTTON_DISMISS, *_NATIVE_TOOLTIP_EVENTS, QEvent.ToolTip))
 # Legacy painter aliases resolve through the one semantic palette in
 # native_ui_common.colors; keep the Qt color strings valid for QColor.
 _PALETTES = ('light', 'dark')
@@ -18,6 +24,7 @@ _PALETTES = ('light', 'dark')
 
 def allows_hover_hint(widget):
     if not isinstance(widget,QAbstractButton):return False
+    if widget.property('flickdockHoverHelp'):return bool(widget.toolTip().strip())
     hides_text=isinstance(widget,QToolButton) and widget.toolButtonStyle()==Qt.ToolButtonIconOnly
     if widget.text().strip() and not hides_text:return False
     return not widget.icon().isNull() or bool(getattr(widget,'glyph',None)) or bool(widget.property('flickdockIconOnly'))
@@ -36,13 +43,6 @@ def _style_message_box(widget):
     palette=widget.palette();desired=QColor(colors(_theme)['dialog_surface'])
     if palette.color(QPalette.Window)!=desired:
         palette.setColor(QPalette.Window,desired);widget.setPalette(palette)
-
-
-class _DialogPalette(QObject):
-    def eventFilter(self,watched,event):
-        if isinstance(watched,QMessageBox) and event.type() in (QEvent.Polish,QEvent.Show):
-            _style_message_box(watched)
-        return False
 
 
 class _PaintedTooltip(QWidget):
@@ -73,6 +73,7 @@ class _TooltipCorners(QObject):
         super().__init__(parent)
         self._button=None
         self._popup=None
+        self._updating=False
         self._dismiss=QTimer(self);self._dismiss.setSingleShot(True)
         self._dismiss.timeout.connect(self._clear)
         self._timer=QTimer(self);self._timer.setSingleShot(True)
@@ -132,26 +133,29 @@ class _TooltipCorners(QObject):
         if duration:self._dismiss.start(duration)
 
     def eventFilter(self,watched,event):
-        if getattr(self,'_updating',False):return False
         kind=event.type()
+        if kind not in _THEME_EVENTS:return False
+        if kind in _NATIVE_SHOW and isinstance(watched,QMessageBox):
+            _style_message_box(watched)
+        if self._updating:return False
         if kind==QEvent.ToolTip and isinstance(watched,QWidget):
             if self._text(watched):self._start(watched)
             event.accept();return True
         if isinstance(watched,QAbstractButton):
-            if kind in (QEvent.Enter,QEvent.HoverEnter) and self._text(watched):
+            if kind in _BUTTON_ENTER and self._text(watched):
                 self._start(watched)
-            elif kind in (QEvent.Leave,QEvent.Hide,QEvent.MouseButtonPress,QEvent.WindowDeactivate):
+            elif kind in _BUTTON_DISMISS:
                 if watched is self._current_button():self._clear()
-        if (kind in (QEvent.Hide,QEvent.WindowDeactivate) and self._popup is not None
+        if (kind in _OWNER_DISMISS and self._popup is not None
                 and isValid(self._popup) and self._popup.parentWidget() is watched):
             self._clear()
-        if kind in (QEvent.Polish,QEvent.Show,QEvent.Resize) and watched.metaObject().className()=='QTipLabel':
+        if kind in _NATIVE_TOOLTIP_EVENTS and isinstance(watched,QLabel) and watched.metaObject().className()=='QTipLabel':
             self._updating=True
             try:
                 if not watched.testAttribute(Qt.WA_TranslucentBackground):
                     watched.setAttribute(Qt.WA_TranslucentBackground,True)
                 if not watched.mask().isEmpty():watched.clearMask()
-                if kind in (QEvent.Polish,QEvent.Show):
+                if kind in _NATIVE_SHOW:
                     _style_tooltip(watched)
                     if watched.margin()!=0:watched.setMargin(0);watched.adjustSize()
                     if not watched.windowFlags() & Qt.NoDropShadowWindowHint:
@@ -233,8 +237,6 @@ def apply_application(app, font_family):
     for role, key in roles.items():
         palette.setColor(getattr(QPalette.ColorRole, role), QColor(color(key)))
     app.setPalette(palette)
-    if not getattr(app,'_flickdock_dialog_palette',None):
-        app._flickdock_dialog_palette=_DialogPalette(app);app.installEventFilter(app._flickdock_dialog_palette)
     # One application-level tooltip style also covers icon buttons created by
     # individual dialogs and QToolTip.showText().  Keep any existing app QSS.
     c=colors(_theme)

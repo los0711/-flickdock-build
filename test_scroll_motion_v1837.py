@@ -78,6 +78,30 @@ class ScrollTests(unittest.TestCase):
         bar.setValue(bar.maximum());self.assertTrue(self.controller.wheel(wheel(pixels=-7)))
         self.assertTrue(self.area._flickdock_boundary_bounce.overlay.isVisible())
 
+    def test_windows_precision_burst_has_one_commit_and_preserves_reversal_and_end(self):
+        from types import SimpleNamespace
+        bar=self.area.verticalScrollBar()
+        bar.setValue(120)
+        self.area.setProperty('deferWheelPaint',True)
+        controller=InertialWheelScroll(self.area)
+        writes=[]
+        bar.valueChanged.connect(writes.append)
+        with patch('settings_navigation.sys',SimpleNamespace(platform='win32')):
+            for pixels in (-7,-12,5):
+                self.assertTrue(controller.wheel(wheel(pixels=pixels,phase=Qt.ScrollUpdate)))
+            self.assertEqual(writes,[])
+            controller.precision.timeout.emit()
+            self.assertEqual(writes,[134])
+            self.assertTrue(controller.precision.isActive())
+            self.assertTrue(controller.wheel(wheel(pixels=8,phase=Qt.ScrollMomentum)))
+            self.assertFalse(controller.wheel(wheel(phase=Qt.ScrollEnd)))
+            self.assertEqual(writes,[134,126])
+            self.assertFalse(controller.precision.isActive())
+            self.assertTrue(controller.wheel(wheel(pixels=-9,phase=Qt.ScrollUpdate)))
+            self.area.hide()
+            self.assertFalse(controller.precision.isActive())
+            self.assertEqual(writes,[134,126])
+
     def test_mac_trackpad_releases_at_the_edge_without_waiting_for_momentum(self):
         from types import SimpleNamespace
         bar=self.area.verticalScrollBar()

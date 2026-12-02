@@ -84,10 +84,19 @@ class TransferEntryRouter(QObject):
         if kind==QEvent.DragLeave:
             if self.surface.isVisible() and not self._dropping:self.leave.start(60)
             return False
-        if not self.button.isVisible() or not original_paths(event.mimeData()):return False
+        if not self.button.isVisible():return False
         point=watched.mapTo(self.root,event.position().toPoint())
         entry=QRect(self.button.mapTo(self.root,QPoint()),self.button.size()).adjusted(-8,-8,8,8)
         inside=entry.contains(point) or self.surface.isVisible() and self.surface.geometry().contains(point)
+        # OLE may synchronously ask another process to materialize its URL
+        # list. Ordinary shelf movement never needs the transfer paths.
+        if not inside and not self.surface.isVisible():return False
+        mime=event.mimeData()
+        if kind==QEvent.Drop:
+            paths=original_paths(mime)
+            if not paths:return False
+        elif not mime.hasUrls() or not any(url.isLocalFile() and url.toLocalFile() for url in mime.urls()):
+            return False
         if not inside:
             if self.surface.isVisible():self.reset()
             return False
@@ -98,7 +107,7 @@ class TransferEntryRouter(QObject):
         if kind==QEvent.Drop:
             mode=self.surface.active
             if mode is None:self.reset();event.ignore();return True
-            paths=original_paths(event.mimeData());self._dropping=True
+            self._dropping=True
             if not reduced_motion():
                 self.surface.set_target(None,accepted=True)
                 self.feedback.start()

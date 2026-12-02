@@ -17,6 +17,15 @@ from native_ui_common import paint_rounded_surface,RADIUS_CONTROL_PX,RADIUS_WIND
 import ui_theme
 
 
+SHELF_SHADOW_BLUR = 28
+SHELF_SHADOW_OFFSET = QPoint(0,7)
+SHELF_SHADOW_ALPHA = 42
+
+
+def shelf_shadow_color(alpha=SHELF_SHADOW_ALPHA):
+    return neutral_shadow_color(QColor(18,31,53,alpha))
+
+
 class Spring(QObject):
     """Retargetable spring channels. Reversals retain their current velocity.
 
@@ -38,7 +47,7 @@ class Spring(QObject):
         self._finished: Callable[[], None] | None = None
         self._last_tick = time.perf_counter()
         self._started_at = self._last_tick
-        self._timer = FramePulse(self)
+        self._timer = FramePulse(self,follow_refresh_rate=True)
         self._timer.timeout.connect(self._tick)
         # A spring is a value transition, not a promise that the compositor
         # keeps delivering frames. If the native clock stalls (occluded window,
@@ -155,7 +164,7 @@ class MotionShadow(QGraphicsDropShadowEffect):
     The widget's hit bounds stay stable. Only its painted presentation moves,
     so pointer interaction and layout don't jitter as the surface springs.
     """
-    def __init__(self, widget: QWidget, alpha: int = 45, *, cache_while=None):
+    def __init__(self, widget: QWidget, alpha: int = 45, *, cache_while=None, live_at_rest=None):
         super().__init__(widget)
         self.sx = self.sy = 1.0
         self.dx = self.dy = 0.0
@@ -166,9 +175,10 @@ class MotionShadow(QGraphicsDropShadowEffect):
         self._source_bounds=QRectF()
         self._source_dpr=0.
         self._cache_while=cache_while
-        self.setBlurRadius(28)
-        self.setOffset(0, 7)
-        self.setColor(neutral_shadow_color(QColor(18, 31, 53, alpha)))
+        self._live_at_rest=live_at_rest
+        self.setBlurRadius(SHELF_SHADOW_BLUR)
+        self.setOffset(SHELF_SHADOW_OFFSET)
+        self.setColor(shelf_shadow_color(alpha))
 
     def set_motion(self, sx: float = 1, sy: float = 1, dx: float = 0, dy: float = 0) -> None:
         self.sx = max(.05, min(1.3, float(sx)))
@@ -230,26 +240,36 @@ class MotionShadow(QGraphicsDropShadowEffect):
         bounds = self.sourceBoundingRect(Qt.CoordinateSystem.LogicalCoordinates)
         snapshot=self._surface_snapshot
         active=snapshot is not None and snapshot.active
+        cached_motion=(self._cache_while is not None and (not active or snapshot.mix>=1)
+                       and self._cache_while())
+        direct=(not active and not cached_motion and self.sx==self.sy==1 and self.dx==self.dy==0
+                and self._live_at_rest is not None and self._live_at_rest())
         # QWidget drawSource() can restore its own painter state and bypass
-        # the caller's scale/clip. Always composite its cached pixmap ourselves,
-        # at rest as well as in motion, so intermediate and final frames share
-        # exactly one transform-respecting path.
+        # the caller's scale/clip. In motion, keep using the same clipped
+        # pixmap compositor. The inset contents of a settled overview can
+        # instead use Qt's dirty-region paint directly.
         offset=QPoint()
-        if active and snapshot.mix<1:
+        if direct:
+            # The first transform after live painting must capture this
+            # scene. A pixmap saved by the previous entrance is stale here.
+            if not self._source_cache.isNull():self.invalidate_source()
+            source=None
+        elif active and snapshot.mix<1:
             # The endpoint was rendered once at the final layout size. Asking
             # Qt for the live source on every blend tick repaints the entire
             # overview; use that endpoint until the final live-source handoff.
             source=snapshot.target
         else:
             ratio=self.parent().devicePixelRatioF()
-            if self._cache_while is None or not self._cache_while():self.invalidate_source()
+            if not cached_motion:self.invalidate_source()
             if self._source_cache.isNull() or self._source_bounds!=bounds or self._source_dpr!=ratio:
                 self._source_cache=self.sourcePixmap(Qt.CoordinateSystem.LogicalCoordinates,self._source_offset,
                                                      QGraphicsEffect.PixmapPadMode.NoPad)
                 self._source_bounds=QRectF(bounds);self._source_dpr=ratio
             source=self._source_cache;offset=self._source_offset
         def draw_live(target):
-            if active and snapshot.mix<1:snapshot.draw_target(target,QRectF(QPointF(),bounds.size()))
+            if direct:self.drawSource(target)
+            elif active and snapshot.mix<1:snapshot.draw_target(target,QRectF(QPointF(),bounds.size()))
             else:target.drawPixmap(QPointF(offset),source)
         rect=self._surface_rect(snapshot) if active else bounds
         center = rect.center()
