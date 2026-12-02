@@ -103,7 +103,7 @@ jobs:
     uses: ./.github/workflows/macos-build.yml
     with:
       test_build: true
-      desktop_checks: ${{ inputs.target == 'mac-arm64' }}
+      desktop_checks: true
     permissions:
       contents: read
 

@@ -9,6 +9,15 @@ import release_pipeline as pipeline
 
 
 class ReleasePipelineTests(unittest.TestCase):
+    def test_mac_desktop_release_checks_apply_to_both_publication_targets(self):
+        workflow = (pipeline.ROOT / '.github/workflows/central-release.yml').read_text(encoding='utf-8')
+        mac_job = workflow.split('\n  macos:\n', 1)[1].split('\n  publish:\n', 1)[0]
+        self.assertIn("inputs.target != 'windows-x64'", mac_job)
+        self.assertIn('    uses: ./.github/workflows/macos-build.yml', mac_job)
+        desktop_input = [line.strip() for line in mac_job.splitlines()
+                         if line.strip().startswith('desktop_checks:')]
+        self.assertEqual(desktop_input, ['desktop_checks: true'])
+
     def test_only_manual_main_runs_can_publish(self):
         env = {'GITHUB_ACTIONS':'true','GITHUB_REPOSITORY':pipeline.REPO,
                'GITHUB_REF':'refs/heads/main','GITHUB_EVENT_NAME':'workflow_dispatch',
