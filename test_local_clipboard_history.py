@@ -42,12 +42,12 @@ class LocalClipboardStoreTests(unittest.TestCase):
             unrelated=root/'unrelated.txt';unrelated.touch()
             original_db=store.path
             self.assertTrue(settings.update(clipboard_history_dir=target))
-            self.assertEqual(store.root,target)
+            self.assertEqual(store.root,target.resolve())
             self.assertFalse(original_db.exists())
             self.assertTrue(unrelated.is_file())
             for item in ([key,reference] if store.include_file_references else [key]):
                 attachment=Path(store.execute('payload',item)[1][0])
-                self.assertEqual(attachment,target/'clipboard-history-files'/key/received.name)
+                self.assertEqual(attachment,target.resolve()/'clipboard-history-files'/key/received.name)
                 self.assertEqual(attachment.read_bytes(),b'kept attachment')
             after=store.execute('remember_cloud_files','second',[received],files.parent)
             self.assertTrue(after)
@@ -57,7 +57,7 @@ class LocalClipboardStoreTests(unittest.TestCase):
             self.assertEqual((rows[0]['id'],rows[0]['pinned']),(photo,1))
             self.assertFalse(QImage.fromData(reopened.execute('payload',photo)[1]).isNull())
             self.assertTrue(settings.update(clipboard_history_dir=root))
-            self.assertEqual(SettingsStore(root).clipboard_history_storage().root,root)
+            self.assertEqual(SettingsStore(root).clipboard_history_storage().root,root.resolve())
             self.assertFalse((target/original_db.name).exists())
 
     def test_storage_change_rolls_back_conflicts_copy_and_settings_errors(self):
@@ -79,8 +79,8 @@ class LocalClipboardStoreTests(unittest.TestCase):
                 with failure,self.assertRaises(OSError):
                     settings.update(clipboard_history_dir=target)
                 self.assertEqual(list(target.iterdir()),[])
-                self.assertEqual(store.root,root)
-                self.assertEqual(Path(settings.clipboard_history_dir),root)
+                self.assertEqual(store.root,root.resolve())
+                self.assertEqual(Path(settings.clipboard_history_dir),root.resolve())
                 self.assertEqual(Path(store.execute('payload',key)[1][0]).read_bytes(),b'a')
             with self.assertRaises(ValueError):
                 settings.update(clipboard_history_dir=store.files)
@@ -130,7 +130,7 @@ class LocalClipboardStoreTests(unittest.TestCase):
                 settings.update(clipboard_history_dir=target)
             self.assertEqual(list(target.iterdir()),[])
             self.assertEqual((outside/'keep.txt').read_text(encoding='utf8'),'private')
-            self.assertEqual(store.root,root)
+            self.assertEqual(store.root,root.resolve())
 
     def test_quit_during_copy_leaves_original_active_and_retryable(self):
         from app_settings import SettingsStore
@@ -147,7 +147,7 @@ class LocalClipboardStoreTests(unittest.TestCase):
                 settings.update(clipboard_history_dir=target)
             self.assertEqual(list(target.iterdir()),[])
             reopened=SettingsStore(root)
-            self.assertEqual(Path(reopened.clipboard_history_dir),root)
+            self.assertEqual(Path(reopened.clipboard_history_dir),root.resolve())
             with patch('clipboard_history_store.os.link',side_effect=OSError('different volumes')):
                 reopened.update(clipboard_history_dir=target)
             stored=Path(reopened.clipboard_history_storage().execute('payload',key)[1][0])
