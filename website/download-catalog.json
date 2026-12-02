@@ -184,7 +184,7 @@
           "originKey": "v1.8.37/sha256-979e8eb62f619b7ebed471aabdcd41819e4cd25f2949b61f8238bd195dd78695/FlickDock-1.8.37-macOS-arm64.pkg"
         }
       ],
-      "r2Removed": false
+      "r2Removed": true
     },
     {
       "version": "1.8.38",
@@ -218,7 +218,7 @@
           "originKey": "v1.8.38/sha256-90a3c03f758f0b21398017b138b3552831c9596112472a8c7fff3234df201d7b/FlickDock-1.8.38-macOS-arm64.pkg"
         }
       ],
-      "r2Removed": false
+      "r2Removed": true
     },
     {
       "version": "1.8.39",
@@ -326,6 +326,40 @@
           "sha256": "cbb6ae4911925e2f2852ceaf1da677e0e20e1b58b1e625281287e7d15b486fbb",
           "archive": "https://github.com/los0711/-flickdock-build/releases/download/v1.8.40/FlickDock-1.8.40-macOS-arm64-latency.pkg",
           "originKey": "v1.8.40/sha256-cbb6ae4911925e2f2852ceaf1da677e0e20e1b58b1e625281287e7d15b486fbb/FlickDock-1.8.40-macOS-arm64-latency.pkg"
+        }
+      ],
+      "r2Removed": false
+    },
+    {
+      "version": "1.8.41",
+      "assets": [
+        {
+          "name": "FlickDock-Setup-1.8.41.exe",
+          "bytes": 70380980,
+          "sha256": "bc1ebb19114e147f2ed723c64966acbd3298eaa8a02671f2cc69cb5a2048419f",
+          "archive": "https://github.com/los0711/-flickdock-build/releases/download/v1.8.41/FlickDock-Setup-1.8.41.exe",
+          "originKey": "v1.8.41/sha256-bc1ebb19114e147f2ed723c64966acbd3298eaa8a02671f2cc69cb5a2048419f/FlickDock-Setup-1.8.41.exe"
+        },
+        {
+          "name": "FlickDock-1.8.41-macOS-arm64.zip",
+          "bytes": 84422364,
+          "sha256": "4602c860b0b66e49ee29a6348d123406accffa0c9e01d2cbe976d9e63401e6cc",
+          "archive": "https://github.com/los0711/-flickdock-build/releases/download/v1.8.41/FlickDock-1.8.41-macOS-arm64.zip",
+          "originKey": "v1.8.41/sha256-4602c860b0b66e49ee29a6348d123406accffa0c9e01d2cbe976d9e63401e6cc/FlickDock-1.8.41-macOS-arm64.zip"
+        },
+        {
+          "name": "FlickDock-1.8.41-macOS-arm64.dmg",
+          "bytes": 96164418,
+          "sha256": "56a4394a70b555607010f387e595173093ca9e8f111ad8700edff2477511a8f7",
+          "archive": "https://github.com/los0711/-flickdock-build/releases/download/v1.8.41/FlickDock-1.8.41-macOS-arm64.dmg",
+          "originKey": "v1.8.41/sha256-56a4394a70b555607010f387e595173093ca9e8f111ad8700edff2477511a8f7/FlickDock-1.8.41-macOS-arm64.dmg"
+        },
+        {
+          "name": "FlickDock-1.8.41-macOS-arm64.pkg",
+          "bytes": 80812194,
+          "sha256": "1479dbbab1c5f1878e3c9f689c6c00aabb43d275ca58b44e462ec65ed9149e25",
+          "archive": "https://github.com/los0711/-flickdock-build/releases/download/v1.8.41/FlickDock-1.8.41-macOS-arm64.pkg",
+          "originKey": "v1.8.41/sha256-1479dbbab1c5f1878e3c9f689c6c00aabb43d275ca58b44e462ec65ed9149e25/FlickDock-1.8.41-macOS-arm64.pkg"
         }
       ],
       "r2Removed": false
